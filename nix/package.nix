@@ -43,9 +43,11 @@ rustPlatform.buildRustPackage rec {
   ];
 
   postInstall = ''
-    wrapProgram $out/bin/palisade \
-      --prefix PATH : ${lib.makeBinPath [ openconnect ]} \
-      --prefix LD_LIBRARY_PATH : $runtimeLibs
+    for bin in palisade palisade-daemon; do
+      wrapProgram $out/bin/$bin \
+        --prefix PATH : ${lib.makeBinPath [ openconnect ]} \
+        --prefix LD_LIBRARY_PATH : $runtimeLibs
+    done
 
     mkdir -p $out/share/applications
     substitute ${./palisade.desktop} $out/share/applications/palisade.desktop \

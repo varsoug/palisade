@@ -36,6 +36,31 @@ Linux, `%APPDATA%\Palisade\palisade\` on Windows). When there is no user
 config, the app falls back to `/etc/palisade/config.json` — that is how the
 NixOS module provisions portals declaratively.
 
+### Tray behaviour: X11 and Wayland
+
+Enable **Close to tray** in Settings to keep the VPN connected when the window
+is closed. How that works depends on the session type:
+
+| Session | What closing the window does |
+| --- | --- |
+| X11 | The GUI window is hidden (the existing direct-mode path) and the tray icon stays in the GUI process. Reopen from the tray. |
+| Wayland, with a StatusNotifier tray host | The window is destroyed and the GUI process exits, but `palisade-daemon` keeps the VPN session, connection state, and tray icon alive. Clicking the tray icon launches a fresh `palisade` window and reconnects to the daemon, which restores state and pending prompts. |
+| No StatusNotifier tray host (or flag off) | Close quits the app and disconnects the VPN as usual. Settings shows "No system tray on this desktop — closing still quits." |
+
+The daemon is started automatically by the GUI on Wayland when the flag is
+enabled. It is unprivileged; in daemon mode it owns the privileged VPN helper,
+so closing a window cannot tear down the tunnel. It listens only on a
+user-private Unix socket (`palisade-daemon.sock`, mode `0600`) under
+`$XDG_RUNTIME_DIR` and verifies the connecting user. Passwords and one-time
+codes are never sent over that socket: a daemon-mode password must be saved in
+the OS keyring (the GUI says so if you try to decline), and the daemon reads it
+itself. The Nix package installs both `palisade` and `palisade-daemon`, with
+`palisade-daemon` alongside the GUI in `$out/bin`.
+
+To quit for good, use **Quit** in the tray menu: it disconnects the VPN and
+stops the daemon. On X11, the tray Quit closes the GUI and ends the session;
+closing the window with the flag on only hides it.
+
 ## 🐧 NixOS
 
 This repo is a flake. Install the app on NixOS with the module:

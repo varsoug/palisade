@@ -140,6 +140,15 @@
             (map (p: "echo ${nixpkgs.lib.escapeShellArg (builtins.unsafeDiscardStringContext p)} >> \"$out\"") forcedDrvPaths);
         in
         {
+          packagedBinaries = pkgs.runCommand "palisade-packaged-binaries" { } ''
+            for bin in palisade palisade-daemon; do
+              test -x ${self.packages.${system}.palisade}/bin/$bin || {
+                echo "missing packaged binary: $bin" >&2
+                exit 1
+              }
+            done
+            echo ok > "$out"
+          '';
           inherit (self.packages.${system}) palisade;
           module-eval = pkgs.runCommand "palisade-module-eval" { } ''
             echo ${nixpkgs.lib.escapeShellArg checked} > "$out"

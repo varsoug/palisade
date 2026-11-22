@@ -34,5 +34,6 @@ mkShell {
 
   shellHook = ''
     echo "palisade dev shell — cargo build / cargo clippy --all-targets -- -D warnings / cargo test"
+    echo "workspace binaries: palisade (palisade-gui), palisade-daemon (palisade-daemon)"
   '';
 }
