@@ -61,6 +61,10 @@ pub enum DaemonResponse {
     Event(ConnEvent),
     #[serde(deserialize_with = "deserialize_config")]
     Config(AppConfig),
+    PromptPassword {
+        portal_index: usize,
+        remember: bool,
+    },
     Error(String),
     #[serde(deserialize_with = "deserialize_ok")]
     Ok,
@@ -221,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn client_reads_events_before_reply() {
+    fn client_reads_reply_then_events() {
         use std::io::{BufRead as _, Write as _};
         use std::os::unix::net::UnixListener;
         use std::time::Duration;
@@ -246,7 +250,7 @@ mod tests {
             assert_eq!(line.trim_end(), r#"{"GetState":null}"#);
             stream
                 .write_all(
-                    b"{\"Event\":{\"Challenge\":\"Enter OTP\"}}\n{\"State\":\"Connecting\"}\n",
+                    b"{\"State\":\"Connecting\"}\n{\"Event\":{\"Challenge\":\"Enter OTP\"}}\n",
                 )
                 .unwrap();
         });
@@ -261,13 +265,13 @@ mod tests {
             reader: BufReader::new(stream.try_clone().unwrap()),
             writer: stream,
         };
-        let event = client.request(&DaemonRequest::GetState).unwrap();
+        let reply = client.request(&DaemonRequest::GetState).unwrap();
+        assert_eq!(reply, DaemonResponse::State(ConnState::Connecting));
+        let event = client.read_response().unwrap();
         assert_eq!(
             event,
             DaemonResponse::Event(ConnEvent::Challenge("Enter OTP".into()))
         );
-        let reply = client.read_response().unwrap();
-        assert_eq!(reply, DaemonResponse::State(ConnState::Connecting));
 
         server.join().unwrap();
         std::fs::remove_file(&path).ok();
@@ -297,6 +301,16 @@ mod tests {
         );
         let ok: DaemonResponse = serde_json::from_str(r#"{"Ok":null}"#).unwrap();
         assert_eq!(ok, DaemonResponse::Ok);
+        let prompt: DaemonResponse =
+            serde_json::from_str(r#"{"PromptPassword":{"portal_index":2,"remember":false}}"#)
+                .unwrap();
+        assert_eq!(
+            prompt,
+            DaemonResponse::PromptPassword {
+                portal_index: 2,
+                remember: false
+            }
+        );
         let challenge: DaemonResponse =
             serde_json::from_str(r#"{"Event":{"Challenge":"Enter OTP"}}"#).unwrap();
         assert_eq!(

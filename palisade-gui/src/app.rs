@@ -11,6 +11,22 @@ use crate::daemon_client::{DaemonClient, DaemonRequest, DaemonResponse};
 const MAX_LOG_LINES: usize = 500;
 const SHOW_LOG_LINES: usize = 60;
 
+/// The daemon starts a fresh GUI after a tray Connect finds no keyring
+/// password. It passes only the portal index and remember flag; the secret is
+/// entered here and stored locally, never sent over IPC.
+fn password_prompt_from_env(config: &AppConfig) -> Option<(usize, String, bool)> {
+    let index: usize = std::env::var("PALISADE_PASSWORD_PORTAL")
+        .ok()?
+        .parse()
+        .ok()?;
+    config.portals.get(index)?;
+    let remember = !matches!(
+        std::env::var("PALISADE_PASSWORD_REMEMBER"),
+        Ok(value) if value == "0"
+    );
+    Some((index, String::new(), remember))
+}
+
 /// How this GUI owns (or shares) the VPN session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunMode {
@@ -196,6 +212,7 @@ impl GpConnect {
     /// Build a client-mode app without spawning a Session: the daemon owns it.
     pub fn from_daemon(daemon: DaemonClient, config: AppConfig) -> Self {
         let selected = config.last_portal.filter(|&i| i < config.portals.len());
+        let password_prompt = password_prompt_from_env(&config);
         Self {
             config,
             session: None,
@@ -205,7 +222,7 @@ impl GpConnect {
             events: None,
             logs: VecDeque::new(),
             stage: None,
-            password_prompt: None,
+            password_prompt,
             challenge_prompt: None,
             editor: None,
             selected,
@@ -218,8 +235,9 @@ impl GpConnect {
         }
     }
 
-    /// Send a request to the daemon, applying any events it relays ahead of
-    /// the reply. Returns the reply's error message, if any.
+    /// Send a request to the daemon. Each request is answered directly and any
+    /// relayed events follow; leading events are tolerated for compatibility.
+    /// Apply them all and return the reply.
     fn daemon_request(&mut self, request: DaemonRequest) -> Result<DaemonResponse, String> {
         let Some(daemon) = self.daemon.as_mut() else {
             return Err("not connected to the daemon".into());
@@ -233,8 +251,17 @@ impl GpConnect {
         for event in events {
             self.apply_event(event);
         }
-        if let DaemonResponse::State(state) = &reply {
-            self.state = state.clone();
+        match &reply {
+            DaemonResponse::State(state) => self.state = state.clone(),
+            DaemonResponse::PromptPassword {
+                portal_index,
+                remember,
+            } => {
+                self.password_prompt = Some((*portal_index, String::new(), *remember));
+                self.status_message =
+                    Some("Daemon mode requires saving the password in the OS keyring".into());
+            }
+            _ => {}
         }
         Ok(reply)
     }

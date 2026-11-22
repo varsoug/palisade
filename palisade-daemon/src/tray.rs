@@ -70,6 +70,7 @@ impl TrayState {
 #[derive(Clone, Default)]
 struct Shared {
     state: TrayState,
+    dark: bool,
     actions: Vec<TrayAction>,
 }
 
@@ -128,7 +129,7 @@ fn load_icon(png: &[u8]) -> Option<ksni::Icon> {
     })
 }
 
-fn icon(state: &TrayState) -> Option<ksni::Icon> {
+fn icon_asset(state: &TrayState, dark: bool) -> &'static [u8] {
     let name = if state.busy {
         "running"
     } else if state.connected {
@@ -138,12 +139,52 @@ fn icon(state: &TrayState) -> Option<ksni::Icon> {
     } else {
         "running"
     };
-    let path = match name {
-        "running" => include_bytes!("../../assets/tray-running.png").as_slice(),
-        "connected" => include_bytes!("../../assets/tray-connected.png").as_slice(),
-        _ => include_bytes!("../../assets/tray-error.png").as_slice(),
+    match (name, dark) {
+        ("running", false) => include_bytes!("../../assets/tray-running.png").as_slice(),
+        ("running", true) => include_bytes!("../../assets/tray-running-dark.png").as_slice(),
+        ("connected", false) => include_bytes!("../../assets/tray-connected.png").as_slice(),
+        ("connected", true) => include_bytes!("../../assets/tray-connected-dark.png").as_slice(),
+        ("error", false) => include_bytes!("../../assets/tray-error.png").as_slice(),
+        ("error", true) => include_bytes!("../../assets/tray-error-dark.png").as_slice(),
+        _ => unreachable!(),
+    }
+}
+
+fn icon(state: &TrayState, dark: bool) -> Option<ksni::Icon> {
+    load_icon(icon_asset(state, dark))
+}
+
+/// Resolve the tray palette from the same settings the GUI uses. `System`
+/// follows the freedesktop desktop preference; when it is unavailable, dark
+/// matches eframe's default on this platform.
+fn system_prefers_dark() -> bool {
+    let dark = || -> zbus::Result<u32> {
+        let connection = zbus::blocking::Connection::session()?;
+        let proxy = zbus::blocking::Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+        )?;
+        let value: zbus::zvariant::OwnedValue = proxy.get_property("ColorScheme")?;
+        value
+            .downcast_ref::<(u32,)>()
+            .map(|(v,)| v)
+            .map_err(|e| zbus::Error::Failure(format!("unexpected color-scheme reply: {e}")))
     };
-    load_icon(path)
+    // 1 = prefers dark, 2 = prefers light, 0 = no preference. eframe's
+    // fallback in the GUI is dark, so match it when the portal is absent.
+    dark().map(|value| value == 1).unwrap_or(true)
+}
+
+pub fn prefers_dark(theme: palisade_core::Theme) -> bool {
+    use palisade_core::Theme;
+
+    match theme {
+        Theme::Dark => true,
+        Theme::Light => false,
+        Theme::System => system_prefers_dark(),
+    }
 }
 
 impl Tray for DaemonTray {
@@ -177,7 +218,7 @@ impl Tray for DaemonTray {
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        icon(&s.state).into_iter().collect()
+        icon(&s.state, s.dark).into_iter().collect()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -260,16 +301,19 @@ impl TrayHandle {
         Some(Self { shared, handle })
     }
 
-    pub fn set_state(&self, state: TrayState) {
+    pub fn set_state(&self, state: TrayState, dark: bool) {
         {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if s.state == state {
+            if s.state == state && s.dark == dark {
                 return;
             }
             s.state = state.clone();
+            s.dark = dark;
         }
         let _ = self.handle.update(|tray| {
-            tray.shared.lock().unwrap_or_else(|e| e.into_inner()).state = state;
+            let mut s = tray.shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.state = state;
+            s.dark = dark;
         });
     }
 
@@ -281,5 +325,19 @@ impl TrayHandle {
                 .unwrap_or_else(|e| e.into_inner())
                 .actions,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_core::Theme;
+
+    #[test]
+    fn explicit_theme_selects_matching_icon_asset() {
+        let state = TrayState::from_conn(&ConnState::Disconnected);
+        assert!(prefers_dark(Theme::Dark));
+        assert!(!prefers_dark(Theme::Light));
+        assert_ne!(icon_asset(&state, false), icon_asset(&state, true));
     }
 }

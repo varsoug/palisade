@@ -122,9 +122,10 @@ impl DaemonState {
                         portal_index,
                         remember: portal.reuse_credentials,
                     });
-                    return DaemonResponse::Error(format!(
-                        "no password stored for portal {portal_index}; store it in the OS keyring and retry"
-                    ));
+                    return DaemonResponse::PromptPassword {
+                        portal_index,
+                        remember: portal.reuse_credentials,
+                    };
                 }
             }
         } else {
@@ -289,7 +290,16 @@ mod tests {
         .is_err());
         let mut state = state(no_password);
         let response = state.handle(DaemonRequest::Connect { portal_index: 0 });
-        assert!(matches!(response, DaemonResponse::Error(_)), "{response:?}");
+        assert_eq!(
+            response,
+            DaemonResponse::PromptPassword {
+                portal_index: 0,
+                remember: true
+            }
+        );
+        assert!(!crate::ipc::encode_response(&response)
+            .unwrap()
+            .contains("hunter2"));
         assert_eq!(
             state.pending_prompt,
             Some(PendingPrompt::Password {
@@ -304,7 +314,7 @@ mod tests {
         let mut state = state(no_password);
         assert!(matches!(
             state.handle(DaemonRequest::Connect { portal_index: 0 }),
-            DaemonResponse::Error(_)
+            DaemonResponse::PromptPassword { .. }
         ));
         // A client must never be able to supply a password through Respond,
         // even when a password prompt is pending.

@@ -117,6 +117,12 @@ pub enum DaemonResponse {
     State(ConnState),
     Event(ConnEvent),
     Config(AppConfig),
+    /// Ask the GUI to collect a password for this portal and store it in the
+    /// OS keyring before retrying Connect. Never carries a secret.
+    PromptPassword {
+        portal_index: usize,
+        remember: bool,
+    },
     Error(String),
     Ok,
 }
@@ -225,6 +231,10 @@ mod tests {
             DaemonResponse::Event(ConnEvent::Stage("Authenticating…".into())),
             DaemonResponse::Event(ConnEvent::Challenge("Enter OTP".into())),
             DaemonResponse::Config(sample_config()),
+            DaemonResponse::PromptPassword {
+                portal_index: 2,
+                remember: false,
+            },
             DaemonResponse::Error("bad request".into()),
             DaemonResponse::Ok,
         ];

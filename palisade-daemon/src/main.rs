@@ -130,7 +130,8 @@ fn run() -> Result<(), String> {
             std::thread::spawn(move || pump_events_loop(pump_state, pump_events));
             if let Some(tray) = daemon_tray {
                 let tray_state = Arc::clone(&shared);
-                std::thread::spawn(move || tray_loop(tray_state, tray));
+                let theme = config.settings.theme;
+                std::thread::spawn(move || tray_loop(tray_state, tray, theme));
             }
             serve(listener, &shared, events).await
         })
@@ -164,17 +165,27 @@ fn pump_events_loop(shared: Arc<Mutex<DaemonState>>, events: Arc<Mutex<EventLog>
     }
 }
 #[cfg(unix)]
-fn tray_loop(shared: Arc<Mutex<DaemonState>>, tray: Arc<tray::TrayHandle>) {
+fn tray_loop(
+    shared: Arc<Mutex<DaemonState>>,
+    tray: Arc<tray::TrayHandle>,
+    theme: palisade_core::Theme,
+) {
+    let cached_dark = std::cell::Cell::new(tray::prefers_dark(theme));
+    let mut last_theme_check = std::time::Instant::now();
     loop {
+        if last_theme_check.elapsed() >= std::time::Duration::from_secs(1) {
+            cached_dark.set(tray::prefers_dark(theme));
+            last_theme_check = std::time::Instant::now();
+        }
         {
             let state = shared.lock().unwrap_or_else(|e| e.into_inner());
             let conn = state.session.state();
-            tray.set_state(tray::TrayState::from_conn(&conn));
+            tray.set_state(tray::TrayState::from_conn(&conn), cached_dark.get());
         }
         for action in tray.take_actions() {
             use tray::ActionKind;
             match action.kind {
-                ActionKind::ShowWindow => spawn_gui(action.token.as_deref()),
+                ActionKind::ShowWindow => spawn_gui(action.token.as_deref(), None),
                 ActionKind::Connect => {
                     let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(idx) = state
@@ -182,7 +193,19 @@ fn tray_loop(shared: Arc<Mutex<DaemonState>>, tray: Arc<tray::TrayHandle>) {
                         .last_portal
                         .filter(|&i| i < state.config.portals.len())
                     {
-                        let _ = state.handle(ipc::DaemonRequest::Connect { portal_index: idx });
+                        let response =
+                            state.handle(ipc::DaemonRequest::Connect { portal_index: idx });
+                        if let DaemonResponse::PromptPassword {
+                            portal_index,
+                            remember,
+                        } = response
+                        {
+                            // No GUI is present to answer the prompt: spawn
+                            // one that asks for the password locally and
+                            // stores it in the OS keyring before retrying.
+                            drop(state);
+                            spawn_gui(None, Some((portal_index, remember)));
+                        }
                     }
                 }
                 ActionKind::Disconnect => {
@@ -205,7 +228,7 @@ fn tray_loop(shared: Arc<Mutex<DaemonState>>, tray: Arc<tray::TrayHandle>) {
 /// Spawn a fresh GUI window from the tray. The XDG activation token must be
 /// handed to the new process before it creates its Wayland surface.
 #[cfg(unix)]
-fn spawn_gui(token: Option<&str>) {
+fn spawn_gui(token: Option<&str>, password_prompt: Option<(usize, bool)>) {
     use std::process::Command;
 
     let gui = std::env::current_exe()
@@ -218,6 +241,14 @@ fn spawn_gui(token: Option<&str>) {
     let mut command = Command::new(gui);
     if let Some(token) = token.filter(|t| !t.is_empty()) {
         command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    if let Some((index, remember)) = password_prompt {
+        command
+            .env("PALISADE_PASSWORD_PORTAL", index.to_string())
+            .env(
+                "PALISADE_PASSWORD_REMEMBER",
+                if remember { "1" } else { "0" },
+            );
     }
     if let Err(e) = command.spawn() {
         tracing::info!("cannot reopen GUI from tray: {e}");
@@ -266,17 +297,13 @@ fn handle_client(
     let mut writer = stream;
     let mut line = String::new();
     let mut cursor = 0u64;
-    // The first request from a freshly spawned GUI is normally GetState. It
-    // also flushes any event published before this client connected.
-    relay_events(&events, &mut cursor, &mut writer)?;
+    // Each request is answered directly before its per-client event backlog is
+    // flushed. The first response therefore always matches the first request;
+    // the GUI handshake can ConfigGet without an event aborting it.
 
     loop {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-
-        // Nothing below holds the daemon-wide mutex while writing to the
-        // socket: a slow client must never block the other clients.
-        relay_events(&events, &mut cursor, &mut writer)?;
 
         if n == 0 {
             return Ok(());
@@ -291,7 +318,10 @@ fn handle_client(
                 Err(e) => DaemonResponse::Error(format!("invalid request: {e}")),
             }
         };
+        // Nothing above holds the daemon-wide mutex while writing to the
+        // socket: a slow client must never block the other clients.
         write_response(&mut writer, response)?;
+        relay_events(&events, &mut cursor, &mut writer)?;
     }
 }
 
@@ -405,6 +435,73 @@ mod tests {
     }
 
     #[test]
+    fn first_response_to_first_request_is_not_a_relayed_event() {
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-daemon-handshake-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        let state = Arc::new(Mutex::new(
+            DaemonState::new(palisade_core::AppConfig::default()).unwrap(),
+        ));
+        let events = Arc::new(Mutex::new(EventLog::new()));
+        events.lock().unwrap().publish(vec![DaemonResponse::Event(
+            palisade_core::ConnEvent::Challenge("Enter OTP".into()),
+        )]);
+
+        let (mut client_std, server_std) = UnixStream::pair().unwrap();
+        server_std.set_nonblocking(true).unwrap();
+        client_std.set_nonblocking(false).unwrap();
+        server_std
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
+        let runtime = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let server = tokio::net::UnixStream::from_std(server_std).unwrap();
+        let server_state = Arc::clone(&state);
+        let server_events = Arc::clone(&events);
+        let handler = std::thread::spawn(move || {
+            handle_client(server, &server_state, server_events).ok();
+        });
+
+        client_std.write_all(br#"{"ConfigGet":null}"#).unwrap();
+        client_std.shutdown(std::net::Shutdown::Write).unwrap();
+        client_std
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
+        let mut reply = String::new();
+        let mut reader = BufReader::new(client_std.try_clone().unwrap());
+        reader.read_line(&mut reply).unwrap();
+
+        assert_eq!(
+            reply.trim_end(),
+            encode_response(&DaemonResponse::Config(palisade_core::AppConfig::default())).unwrap(),
+            "the first response must answer the first request, not replay a backlog event"
+        );
+        assert!(
+            matches!(
+                events.lock().unwrap().peek().first(),
+                Some(DaemonResponse::Event(palisade_core::ConnEvent::Challenge(
+                    _
+                )))
+            ),
+            "the unread event must stay in the backlog for a later request"
+        );
+
+        drop(client_std);
+        handler.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn challenge_reaches_gui_that_reconnects_after_all_windows_closed() {
         let dir = std::env::temp_dir().join(format!(
             "palisade-daemon-otp-test-{}-{}",
@@ -472,7 +569,8 @@ mod tests {
             .unwrap();
         client.write_all(b"{\"GetState\":null}\n").unwrap();
         client.flush().unwrap();
-        // The challenge must reach the client as a normal event response.
+        // The GetState reply comes first; the backlogged challenge follows as
+        // a normal event response on the next line.
         let challenge = encode_response(&DaemonResponse::Event(
             palisade_core::ConnEvent::Challenge("Enter OTP".into()),
         ))
@@ -481,6 +579,15 @@ mod tests {
         let mut reply = String::new();
         let n = reader.read_line(&mut reply).unwrap();
         assert!(n > 0, "reconnecting GUI must receive a reply");
+        assert_eq!(
+            reply.trim_end(),
+            encode_response(&DaemonResponse::State(
+                palisade_core::ConnState::Disconnected
+            ))
+            .unwrap()
+        );
+        reply.clear();
+        reader.read_line(&mut reply).unwrap();
         assert_eq!(reply.trim_end(), challenge);
 
         drop(client);
