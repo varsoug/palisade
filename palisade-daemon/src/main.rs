@@ -26,32 +26,48 @@ fn run() -> Result<(), String> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::net::UnixListener;
-
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| format!("remove stale socket: {e}"))?;
-        }
-        let listener = UnixListener::bind(&path).map_err(|e| format!("bind socket: {e}"))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("protect socket: {e}"))?;
-
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    if let Err(e) = handle_client(stream) {
-                        eprintln!("palisade-daemon: connection error: {e}");
-                    }
-                }
-                Err(e) => eprintln!("palisade-daemon: accept failed: {e}"),
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("create tokio runtime: {e}"))?;
+        runtime.block_on(async {
+            if path.exists() {
+                std::fs::remove_file(&path).map_err(|e| format!("remove stale socket: {e}"))?;
             }
-        }
-        Ok(())
+            let listener =
+                tokio::net::UnixListener::bind(&path).map_err(|e| format!("bind socket: {e}"))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("protect socket: {e}"))?;
+            serve(listener).await
+        })
     }
 
     #[cfg(not(unix))]
     {
         let _ = path;
         Err("palisade-daemon requires a Unix socket".to_string())
+    }
+}
+
+#[cfg(unix)]
+async fn serve(listener: tokio::net::UnixListener) -> Result<(), String> {
+    loop {
+        match listener.accept().await {
+            Ok((_stream, _)) => {
+                let std_stream = _stream
+                    .into_std()
+                    .map_err(|e| format!("accept stream: {e}"))?;
+                std_stream
+                    .set_nonblocking(false)
+                    .map_err(|e| format!("accept stream: {e}"))?;
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_client(std_stream) {
+                        eprintln!("palisade-daemon: connection error: {e}");
+                    }
+                });
+            }
+            Err(e) => eprintln!("palisade-daemon: accept failed: {e}"),
+        }
     }
 }
 
@@ -79,6 +95,73 @@ fn handle_client(stream: std::os::unix::net::UnixStream) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use tokio::runtime;
+
+    #[test]
+    fn silent_client_does_not_block_later_clients() {
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-daemon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sock");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let path_for_server = path.clone();
+        let server = std::thread::spawn(move || {
+            let runtime = runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let listener = {
+                let _guard = runtime.enter();
+                tokio::net::UnixListener::bind(&path_for_server).unwrap()
+            };
+            ready_tx.send(()).unwrap();
+            runtime.block_on(serve(listener)).ok();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // First client connects and deliberately stays silent.
+        let _silent = UnixStream::connect(&path).unwrap();
+        let mut active = UnixStream::connect(&path).unwrap();
+        active
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
+        active.write_all(b"{\"GetState\":null}\n").unwrap();
+        active.flush().unwrap();
+        active.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        let result = active.read_to_string(&mut reply);
+        assert!(
+            result.map(|n| n > 0).unwrap_or(false),
+            "a second client must receive a reply while the first client is silent"
+        );
+        assert_eq!(
+            reply.trim_end(),
+            "{\"Error\":\"daemon operations are not implemented yet\"}"
+        );
+
+        drop(active);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
+        // The daemon accept loop runs until shutdown; leave it detached.
+        drop(server);
     }
 }
 

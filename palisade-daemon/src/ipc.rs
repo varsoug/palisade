@@ -3,16 +3,105 @@
 //! No passwords are carried here: the GUI stores credentials in the OS
 //! keyring and the daemon reads them from there when connecting.
 
-use palisade_core::{AppConfig, ConnEvent, ConnState};
-use serde::{Deserialize, Serialize};
+use palisade_core::{AppConfig, ConnEvent, ConnState, TunnelInfo};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
+
+/// Strict mirrors of payload types owned by `palisade-core`. Core's config
+/// types accept unknown fields for forward compatibility; IPC is a trust
+/// boundary, so unknown members (including `password`) are rejected here.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictAppConfig {
+    portals: Vec<palisade_core::PortalConfig>,
+    last_portal: Option<usize>,
+    settings: palisade_core::Settings,
+}
+
+impl From<StrictAppConfig> for AppConfig {
+    fn from(value: StrictAppConfig) -> Self {
+        Self {
+            portals: value.portals,
+            last_portal: value.last_portal,
+            settings: value.settings,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictTunnelInfo {
+    gateway: String,
+    ip: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictUnit {}
+
+fn deserialize_strict_app_config<'de, D>(deserializer: D) -> Result<AppConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    StrictAppConfig::deserialize(deserializer).map(AppConfig::from)
+}
+
+fn deserialize_strict_conn_state<'de, D>(deserializer: D) -> Result<ConnState, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let map = value
+        .as_object()
+        .ok_or_else(|| D::Error::custom("expected ConnState object"))?;
+    if map.len() != 1 {
+        return Err(D::Error::custom("expected one ConnState variant"));
+    }
+    let (tag, payload) = map.iter().next().unwrap();
+    fn decode<T: serde::de::DeserializeOwned>(
+        payload: &serde_json::Value,
+    ) -> Result<T, serde_json::Error> {
+        serde_json::from_value(payload.clone())
+    }
+    let state = match tag.as_str() {
+        "Disconnected" => {
+            decode::<StrictUnit>(payload).map_err(D::Error::custom)?;
+            ConnState::Disconnected
+        }
+        "Authenticating" => {
+            decode::<StrictUnit>(payload).map_err(D::Error::custom)?;
+            ConnState::Authenticating
+        }
+        "Connecting" => {
+            decode::<StrictUnit>(payload).map_err(D::Error::custom)?;
+            ConnState::Connecting
+        }
+        "Connected" => {
+            let info = decode::<StrictTunnelInfo>(payload).map_err(D::Error::custom)?;
+            ConnState::Connected(TunnelInfo {
+                gateway: info.gateway,
+                ip: info.ip,
+            })
+        }
+        "Error" => ConnState::Error(decode::<String>(payload).map_err(D::Error::custom)?),
+        other => {
+            return Err(D::Error::custom(format!(
+                "unknown ConnState variant `{other}`"
+            )))
+        }
+    };
+    Ok(state)
+}
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub enum DaemonRequest {
-    Connect { portal_index: usize },
+    Connect {
+        portal_index: usize,
+    },
     Disconnect,
     Respond(String),
     ConfigGet,
+    #[serde(deserialize_with = "deserialize_strict_app_config")]
     ConfigSave(AppConfig),
     GetState,
 }
@@ -20,6 +109,7 @@ pub enum DaemonRequest {
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub enum DaemonResponse {
+    #[serde(deserialize_with = "deserialize_strict_conn_state")]
     State(ConnState),
     Event(ConnEvent),
     Config(AppConfig),
@@ -136,6 +226,26 @@ mod tests {
     fn password_field_is_rejected() {
         let line = r#"{"Connect":{"portal_index":0,"password":"hunter2"}}"#;
         let err = decode_request(line).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `password`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn password_field_in_config_save_payload_is_rejected() {
+        let line = r#"{"ConfigSave":{"portals":[],"password":"hunter2"}}"#;
+        let err = decode_request(line).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `password`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn password_field_in_state_payload_is_rejected() {
+        let line = r#"{"State":{"Connected":{"gateway":"gw.example.com","ip":"10.0.0.2","password":"hunter2"}}}"#;
+        let err = serde_json::from_str::<DaemonResponse>(line).unwrap_err();
         assert!(
             err.to_string().contains("unknown field `password`"),
             "unexpected error: {err}"
