@@ -9,8 +9,8 @@ use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 /// Strict mirrors of payload types owned by `palisade-core`. Core's config
 /// types accept unknown fields for forward compatibility; IPC is a trust
 /// boundary, so unknown members (including `password`) are rejected here.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct StrictAppConfig {
     portals: Vec<palisade_core::PortalConfig>,
     last_portal: Option<usize>,
@@ -34,10 +34,6 @@ struct StrictTunnelInfo {
     ip: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictUnit {}
-
 fn deserialize_strict_app_config<'de, D>(deserializer: D) -> Result<AppConfig, D::Error>
 where
     D: Deserializer<'de>,
@@ -50,6 +46,17 @@ where
     D: Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
+    if let serde_json::Value::String(tag) = &value {
+        // Serde encodes externally tagged unit variants as a bare variant name.
+        return match tag.as_str() {
+            "Disconnected" => Ok(ConnState::Disconnected),
+            "Authenticating" => Ok(ConnState::Authenticating),
+            "Connecting" => Ok(ConnState::Connecting),
+            other => Err(D::Error::custom(format!(
+                "unknown ConnState variant `{other}`"
+            ))),
+        };
+    }
     let map = value
         .as_object()
         .ok_or_else(|| D::Error::custom("expected ConnState object"))?;
@@ -62,19 +69,16 @@ where
     ) -> Result<T, serde_json::Error> {
         serde_json::from_value(payload.clone())
     }
+    let unit_variant = |variant| match payload {
+        // Accept the equivalent one-key object form with an empty/null payload.
+        serde_json::Value::Null => Ok(variant),
+        serde_json::Value::Object(fields) if fields.is_empty() => Ok(variant),
+        _ => Err(D::Error::custom("unexpected unit variant payload")),
+    };
     let state = match tag.as_str() {
-        "Disconnected" => {
-            decode::<StrictUnit>(payload).map_err(D::Error::custom)?;
-            ConnState::Disconnected
-        }
-        "Authenticating" => {
-            decode::<StrictUnit>(payload).map_err(D::Error::custom)?;
-            ConnState::Authenticating
-        }
-        "Connecting" => {
-            decode::<StrictUnit>(payload).map_err(D::Error::custom)?;
-            ConnState::Connecting
-        }
+        "Disconnected" => unit_variant(ConnState::Disconnected)?,
+        "Authenticating" => unit_variant(ConnState::Authenticating)?,
+        "Connecting" => unit_variant(ConnState::Connecting)?,
         "Connected" => {
             let info = decode::<StrictTunnelInfo>(payload).map_err(D::Error::custom)?;
             ConnState::Connected(TunnelInfo {
@@ -212,6 +216,46 @@ mod tests {
             let decoded: DaemonResponse = serde_json::from_str(&line).unwrap();
             assert_eq!(decoded, response, "failed round-trip of {line}");
         }
+    }
+
+    #[test]
+    fn conn_state_variants_round_trip() {
+        let states = [
+            ConnState::Disconnected,
+            ConnState::Authenticating,
+            ConnState::Connecting,
+            ConnState::Connected(TunnelInfo {
+                gateway: "gw.example.com".into(),
+                ip: "10.0.0.2".into(),
+            }),
+            ConnState::Error("auth failed".into()),
+        ];
+        for state in states {
+            let response = DaemonResponse::State(state.clone());
+            let line = encode_response(&response).unwrap();
+            let decoded: DaemonResponse = serde_json::from_str(&line).unwrap();
+            assert_eq!(decoded, response, "failed round-trip of {line}");
+        }
+    }
+
+    #[test]
+    fn unit_conn_state_has_exact_externally_tagged_wire_format() {
+        assert_eq!(
+            encode_response(&DaemonResponse::State(ConnState::Disconnected)).unwrap(),
+            "{\"State\":\"Disconnected\"}"
+        );
+    }
+
+    #[test]
+    fn config_save_allows_omitted_default_fields() {
+        let line = r#"{"ConfigSave":{"portals":[]}}"#;
+        assert_eq!(
+            decode_request(line).unwrap(),
+            DaemonRequest::ConfigSave(AppConfig {
+                portals: vec![],
+                ..AppConfig::default()
+            })
+        );
     }
 
     #[test]
