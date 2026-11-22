@@ -2407,6 +2407,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "palisade-daemon"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "palisade-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "palisade-gui"
 version = "0.1.0"
 dependencies = [

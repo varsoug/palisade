@@ -1,0 +1,179 @@
+//! Local JSON IPC protocol between the GUI and the tray daemon.
+//!
+//! No passwords are carried here: the GUI stores credentials in the OS
+//! keyring and the daemon reads them from there when connecting.
+
+use palisade_core::{AppConfig, ConnEvent, ConnState};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub enum DaemonRequest {
+    Connect { portal_index: usize },
+    Disconnect,
+    Respond(String),
+    ConfigGet,
+    ConfigSave(AppConfig),
+    GetState,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub enum DaemonResponse {
+    State(ConnState),
+    Event(ConnEvent),
+    Config(AppConfig),
+    Error(String),
+    Ok,
+}
+
+pub fn decode_request(line: &str) -> Result<DaemonRequest, serde_json::Error> {
+    serde_json::from_str(line)
+}
+
+pub fn encode_response(resp: &DaemonResponse) -> Result<String, serde_json::Error> {
+    match resp {
+        // serde emits a bare `"Ok"` for an externally tagged unit variant;
+        // the wire protocol uses the explicit `{"Ok":null}` shape.
+        DaemonResponse::Ok => Ok("{\"Ok\":null}".to_string()),
+        other => serde_json::to_string(other),
+    }
+}
+
+pub fn socket_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join("palisade-daemon.sock"))
+}
+
+/// Reject connections from another user. The socket is also mode 0600, but
+/// `SO_PEERCRED` is the authoritative check (it also covers inherited fds).
+#[cfg(unix)]
+pub fn check_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<(), String> {
+    use nix::sys::socket::getsockopt;
+    use nix::sys::socket::sockopt::PeerCredentials;
+
+    let expected = nix::unistd::getuid();
+    let peer = getsockopt(stream, PeerCredentials).map_err(|e| format!("peer credentials: {e}"))?;
+    if peer.uid() != expected.as_raw() {
+        return Err(format!(
+            "peer uid {} is not the current user {}",
+            peer.uid(),
+            expected
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_core::{AuthMode, Backend, PortalConfig, TunnelInfo};
+
+    fn sample_config() -> AppConfig {
+        AppConfig {
+            portals: vec![PortalConfig {
+                name: "Work".into(),
+                portal: "vpn.example.com".into(),
+                username: "alice".into(),
+                auth: AuthMode::Password,
+                backend: Backend::Gpclient,
+                reuse_credentials: true,
+            }],
+            last_portal: Some(0),
+            ..AppConfig::default()
+        }
+    }
+
+    #[test]
+    fn request_variants_round_trip() {
+        let cases = [
+            DaemonRequest::Connect { portal_index: 3 },
+            DaemonRequest::Disconnect,
+            DaemonRequest::Respond("123456".into()),
+            DaemonRequest::ConfigGet,
+            DaemonRequest::ConfigSave(sample_config()),
+            DaemonRequest::GetState,
+        ];
+        for request in cases {
+            let line = serde_json::to_string(&request).unwrap();
+            let decoded = decode_request(&line).unwrap();
+            assert_eq!(decoded, request, "failed round-trip of {line}");
+        }
+    }
+
+    #[test]
+    fn response_variants_round_trip() {
+        let cases = [
+            DaemonResponse::State(ConnState::Connected(TunnelInfo {
+                gateway: "gw.example.com".into(),
+                ip: "10.0.0.2".into(),
+            })),
+            DaemonResponse::State(ConnState::Error("auth failed".into())),
+            DaemonResponse::Event(ConnEvent::Log("line".into())),
+            DaemonResponse::Event(ConnEvent::Stage("Authenticating…".into())),
+            DaemonResponse::Event(ConnEvent::Challenge("Enter OTP".into())),
+            DaemonResponse::Config(sample_config()),
+            DaemonResponse::Error("bad request".into()),
+            DaemonResponse::Ok,
+        ];
+        for response in cases {
+            let line = encode_response(&response).unwrap();
+            let decoded: DaemonResponse = serde_json::from_str(&line).unwrap();
+            assert_eq!(decoded, response, "failed round-trip of {line}");
+        }
+    }
+
+    #[test]
+    fn ok_response_has_exact_wire_format() {
+        assert_eq!(
+            encode_response(&DaemonResponse::Ok).unwrap(),
+            "{\"Ok\":null}"
+        );
+    }
+
+    #[test]
+    fn password_field_is_rejected() {
+        let line = r#"{"Connect":{"portal_index":0,"password":"hunter2"}}"#;
+        let err = decode_request(line).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `password`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn unknown_top_level_field_is_rejected() {
+        let line = r#"{"Disconnect":null,"password":"hunter2"}"#;
+        assert!(decode_request(line).is_err());
+    }
+
+    #[test]
+    fn respond_is_not_a_password_field() {
+        // The OTP/code answer is allowed; a password named as such is not.
+        assert_eq!(
+            decode_request(r#"{"Respond":"654321"}"#).unwrap(),
+            DaemonRequest::Respond("654321".into())
+        );
+        assert!(decode_request(r#"{"Respond":{"password":"hunter2"}}"#).is_err());
+    }
+
+    #[test]
+    fn socket_path_uses_xdg_runtime_dir() {
+        // The path is derived at call time; just assert the shape without
+        // mutating process-wide environment in tests.
+        if let Some(path) = socket_path() {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(name, "palisade-daemon.sock");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_user_socketpair_passes_peer_check() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Keep b alive so a's peer remains valid.
+        assert!(super::check_peer_uid(&a).is_ok());
+        drop(b);
+    }
+}

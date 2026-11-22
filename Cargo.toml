@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["palisade-core", "palisade-gui"]
+members = ["palisade-core", "palisade-gui", "palisade-daemon"]
 
 [workspace.package]
 version = "0.1.0"
