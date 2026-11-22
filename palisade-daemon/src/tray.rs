@@ -155,10 +155,13 @@ fn icon(state: &TrayState, dark: bool) -> Option<ksni::Icon> {
 }
 
 /// Resolve the tray palette from the same settings the GUI uses. `System`
-/// follows the freedesktop desktop preference; when it is unavailable, dark
-/// matches eframe's default on this platform.
+/// follows the freedesktop desktop preference exposed through the Settings
+/// portal. When it is unavailable, dark matches eframe's default on this
+/// platform.
 fn system_prefers_dark() -> bool {
-    let dark = || -> zbus::Result<u32> {
+    let color_scheme = || -> zbus::Result<u32> {
+        use zbus::zvariant::{OwnedValue, Value};
+
         let connection = zbus::blocking::Connection::session()?;
         let proxy = zbus::blocking::Proxy::new(
             &connection,
@@ -166,15 +169,36 @@ fn system_prefers_dark() -> bool {
             "/org/freedesktop/portal/desktop",
             "org.freedesktop.portal.Settings",
         )?;
-        let value: zbus::zvariant::OwnedValue = proxy.get_property("ColorScheme")?;
-        value
-            .downcast_ref::<(u32,)>()
-            .map(|(v,)| v)
-            .map_err(|e| zbus::Error::Failure(format!("unexpected color-scheme reply: {e}")))
+        let read_one =
+            proxy.call::<_, _, (u32,)>("ReadOne", &("org.freedesktop.appearance", "color-scheme"));
+        match read_one {
+            Ok((value,)) => Ok(value),
+            Err(_) => {
+                let value: OwnedValue =
+                    proxy.call("Read", &("org.freedesktop.appearance", "color-scheme"))?;
+                let value = match value.downcast_ref::<Value<'_>>() {
+                    Ok(value) => value.downcast_ref::<u32>().map_err(|e| {
+                        zbus::Error::Failure(format!("unexpected color-scheme reply: {e}"))
+                    })?,
+                    Err(_) => {
+                        let (value,) = value.downcast_ref::<(u32,)>().map_err(|e| {
+                            zbus::Error::Failure(format!("unexpected color-scheme reply: {e}"))
+                        })?;
+                        value
+                    }
+                };
+                Ok(value)
+            }
+        }
     };
-    // 1 = prefers dark, 2 = prefers light, 0 = no preference. eframe's
-    // fallback in the GUI is dark, so match it when the portal is absent.
-    dark().map(|value| value == 1).unwrap_or(true)
+    color_scheme()
+        .map(portal_color_scheme_prefers_dark)
+        .unwrap_or(true)
+}
+
+fn portal_color_scheme_prefers_dark(value: u32) -> bool {
+    // 1 = prefers dark, 2 = prefers light, 0 = no preference.
+    value == 1
 }
 
 pub fn prefers_dark(theme: palisade_core::Theme) -> bool {
@@ -332,6 +356,13 @@ impl TrayHandle {
 mod tests {
     use super::*;
     use palisade_core::Theme;
+
+    #[test]
+    fn system_theme_maps_portal_color_scheme() {
+        assert!(portal_color_scheme_prefers_dark(1));
+        assert!(!portal_color_scheme_prefers_dark(0));
+        assert!(!portal_color_scheme_prefers_dark(2));
+    }
 
     #[test]
     fn explicit_theme_selects_matching_icon_asset() {
