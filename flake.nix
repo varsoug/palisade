@@ -43,7 +43,9 @@
       devShells = forAllSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system}; in
         {
-          default = pkgs.callPackage ./nix/dev-shell.nix { };
+          default = pkgs.callPackage ./nix/dev-shell.nix {
+            palisade = self.packages.${system}.palisade;
+          };
         });
 
       nixosModules.default = self.nixosModules.palisade;

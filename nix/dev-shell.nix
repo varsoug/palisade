@@ -16,10 +16,16 @@
 , libxi
 , libxext
 , openconnect
+, palisade
 }:
 
 mkShell {
-  packages = [ cargo rustc clippy rustfmt pkg-config openssl dbus.dev openconnect ];
+  # The packaged derivation installs both binaries (palisade and
+  # palisade-daemon) into $out/bin, so they are directly on PATH here.
+  packages = [
+    cargo rustc clippy rustfmt pkg-config openssl dbus.dev openconnect
+    palisade
+  ];
 
   LD_LIBRARY_PATH = lib.makeLibraryPath [
     libGL
@@ -34,6 +40,6 @@ mkShell {
 
   shellHook = ''
     echo "palisade dev shell — cargo build / cargo clippy --all-targets -- -D warnings / cargo test"
-    echo "workspace binaries: palisade (palisade-gui), palisade-daemon (palisade-daemon)"
+    echo "packaged binaries on PATH: palisade (palisade-gui), palisade-daemon"
   '';
 }
