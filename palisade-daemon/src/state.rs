@@ -1,0 +1,361 @@
+//! Daemon-owned session, config, and prompt state.
+//!
+//! The daemon is the sole authority for the config and the VPN session. The
+//! GUI sends a portal *index*; credentials are read from the OS keyring here
+//! so no secret ever crosses the IPC socket.
+
+use std::io;
+
+use palisade_core::{AppConfig, AuthMode, ConnEvent, Session};
+#[cfg(test)]
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+use crate::ipc::{DaemonRequest, DaemonResponse};
+
+/// A prompt owned by the daemon, replayed to any GUI that connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingPrompt {
+    /// Password auth has no keyring entry. The GUI must store it and retry;
+    /// the password itself is never sent over IPC.
+    Password { portal_index: usize, remember: bool },
+    /// OTP challenge text from the portal; the answer goes through `Respond`.
+    Otp { message: String },
+}
+
+/// Everything that must outlive a GUI window.
+pub struct DaemonState {
+    pub config: AppConfig,
+    pub session: Session,
+    pub events: UnboundedReceiver<ConnEvent>,
+    pub pending_prompt: Option<PendingPrompt>,
+    #[cfg(test)]
+    test_event_tx: UnboundedSender<ConnEvent>,
+    /// Injectable in tests; production uses `palisade_core::get_password`.
+    keyring_password: fn(&str, &str) -> Option<String>,
+    /// Injectable in tests; production uses `AppConfig::save`.
+    save_config: fn(&AppConfig) -> io::Result<()>,
+}
+
+fn default_start_helper() {
+    start_helper_with_daemon_pid();
+}
+
+fn default_keyring_password(portal: &str, username: &str) -> Option<String> {
+    palisade_core::get_password(portal, username)
+}
+
+fn default_save_config(config: &AppConfig) -> io::Result<()> {
+    config.save()
+}
+
+impl DaemonState {
+    pub fn new(config: AppConfig) -> io::Result<Self> {
+        Self::new_with(
+            config,
+            default_start_helper,
+            default_keyring_password,
+            default_save_config,
+        )
+    }
+
+    fn new_with(
+        config: AppConfig,
+        start_helper: fn(),
+        keyring_password: fn(&str, &str) -> Option<String>,
+        save_config: fn(&AppConfig) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        start_helper();
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let session = Session::spawn(event_tx.clone())?;
+        Ok(Self {
+            config,
+            session,
+            events,
+            pending_prompt: None,
+            #[cfg(test)]
+            test_event_tx: event_tx,
+            keyring_password,
+            save_config,
+        })
+    }
+
+    /// Handle one IPC request. Errors become responses, never panics.
+    pub fn handle(&mut self, req: DaemonRequest) -> DaemonResponse {
+        match req {
+            DaemonRequest::Connect { portal_index } => self.connect(portal_index),
+            DaemonRequest::Disconnect => {
+                self.pending_prompt = None;
+                self.session.disconnect();
+                DaemonResponse::Ok
+            }
+            DaemonRequest::Respond(answer) => {
+                if self.pending_prompt.take().is_none() {
+                    return DaemonResponse::Error("no prompt is pending".into());
+                }
+                match self.session.respond(&answer) {
+                    Ok(()) => DaemonResponse::Ok,
+                    Err(e) => DaemonResponse::Error(e),
+                }
+            }
+            DaemonRequest::ConfigGet => DaemonResponse::Config(self.config.clone()),
+            DaemonRequest::ConfigSave(config) => {
+                if let Err(e) = (self.save_config)(&config) {
+                    return DaemonResponse::Error(format!("save config: {e}"));
+                }
+                self.config = config;
+                self.pending_prompt = None;
+                DaemonResponse::Ok
+            }
+            DaemonRequest::GetState => DaemonResponse::State(self.session.state()),
+        }
+    }
+
+    fn connect(&mut self, portal_index: usize) -> DaemonResponse {
+        let Some(portal) = self.config.portals.get(portal_index).cloned() else {
+            return DaemonResponse::Error(format!("unknown portal index {portal_index}"));
+        };
+        let password = if portal.auth == AuthMode::Password {
+            match (self.keyring_password)(&portal.portal, &portal.username) {
+                Some(password) => Some(password),
+                None => {
+                    self.pending_prompt = Some(PendingPrompt::Password {
+                        portal_index,
+                        remember: true,
+                    });
+                    return DaemonResponse::Error(format!(
+                        "no password stored for portal {portal_index}; store it in the OS keyring and retry"
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        self.config.last_portal = Some(portal_index);
+        let _ = (self.save_config)(&self.config);
+        self.pending_prompt = None;
+        let bin = self.config.settings.bin_for(&portal.backend);
+        match self.session.connect(portal, password, bin) {
+            Ok(()) => DaemonResponse::Ok,
+            Err(e) => DaemonResponse::Error(e),
+        }
+    }
+
+    /// Drain parsed session events into IPC responses, keeping prompt state.
+    pub fn drain_events(&mut self) -> Vec<DaemonResponse> {
+        let mut responses = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            if let ConnEvent::Challenge(message) = &event {
+                if self.pending_prompt.is_none() {
+                    self.pending_prompt = Some(PendingPrompt::Otp {
+                        message: message.clone(),
+                    });
+                }
+            }
+            responses.push(DaemonResponse::Event(event));
+        }
+        responses
+    }
+
+    /// Addressed to the session worker without exposing the sender publicly.
+    #[cfg(test)]
+    pub fn challenge_event(&self, message: String) {
+        let _ = self.test_event_tx.send(ConnEvent::Challenge(message));
+    }
+}
+
+/// Pass the daemon's own PID to the privileged helper so it stays up while
+/// GUI windows come and go. Mirrors `palisade-gui::privilege::start_helper`.
+#[cfg(unix)]
+fn start_helper_with_pid(owner_pid: u32) -> Option<HelperGuard> {
+    use std::process::{Command, Stdio};
+
+    const HELPER_BIN: &str = "/usr/local/libexec/palisade-helper";
+
+    if !std::path::Path::new(HELPER_BIN).exists() {
+        return None;
+    }
+    let base = std::env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", nix::unistd::getuid()));
+    let socket_path = format!("{base}/palisade-helper.sock");
+    let _child = Command::new("pkexec")
+        .arg(HELPER_BIN)
+        .arg(&socket_path)
+        .arg(owner_pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| tracing::info!("could not start privileged helper: {e}"))
+        .ok()?;
+    for _ in 0..40 {
+        if std::path::Path::new(&socket_path).exists() {
+            return Some(HelperGuard);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    tracing::info!("privileged helper did not create its socket");
+    Some(HelperGuard)
+}
+
+#[cfg(unix)]
+pub fn start_helper_with_daemon_pid() -> Option<HelperGuard> {
+    start_helper_with_pid(std::process::id())
+}
+
+/// Kept alive for the daemon's lifetime; the helper watches the daemon PID.
+#[cfg(unix)]
+pub struct HelperGuard;
+
+#[cfg(not(unix))]
+pub fn start_helper_with_daemon_pid() -> Option<()> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palisade_core::{Backend, PortalConfig};
+
+    fn sample_config() -> AppConfig {
+        AppConfig {
+            portals: vec![PortalConfig {
+                name: "Work".into(),
+                portal: "vpn.example.com".into(),
+                username: "alice".into(),
+                auth: AuthMode::Password,
+                backend: Backend::Gpclient,
+                reuse_credentials: true,
+            }],
+            last_portal: Some(0),
+            ..AppConfig::default()
+        }
+    }
+
+    fn no_helper() {}
+    fn no_password(_: &str, _: &str) -> Option<String> {
+        None
+    }
+    fn stored_password(_: &str, _: &str) -> Option<String> {
+        Some("secret-from-keyring".into())
+    }
+    fn no_save(_: &AppConfig) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn state(keyring: fn(&str, &str) -> Option<String>) -> DaemonState {
+        DaemonState::new_with(sample_config(), no_helper, keyring, no_save).unwrap()
+    }
+
+    #[test]
+    fn connect_rejects_unknown_portal_index() {
+        let mut state = state(no_password);
+        let response = state.handle(DaemonRequest::Connect { portal_index: 99 });
+        assert!(matches!(response, DaemonResponse::Error(_)), "{response:?}");
+        assert!(state.pending_prompt.is_none());
+    }
+
+    #[test]
+    fn connect_requires_keyring_password() {
+        // The wire format has no password field; the daemon must refuse to
+        // connect until the GUI stores the credential in the OS keyring.
+        assert!(crate::ipc::decode_request(
+            r#"{"Connect":{"portal_index":0,"password":"hunter2"}}"#
+        )
+        .is_err());
+        let mut state = state(no_password);
+        let response = state.handle(DaemonRequest::Connect { portal_index: 0 });
+        assert!(matches!(response, DaemonResponse::Error(_)), "{response:?}");
+        assert_eq!(
+            state.pending_prompt,
+            Some(PendingPrompt::Password {
+                portal_index: 0,
+                remember: true
+            })
+        );
+    }
+
+    #[test]
+    fn connect_reads_password_from_keyring() {
+        let mut state = state(stored_password);
+        let response = state.handle(DaemonRequest::Connect { portal_index: 0 });
+        assert_eq!(response, DaemonResponse::Ok);
+        assert!(state.pending_prompt.is_none());
+    }
+
+    #[test]
+    fn pending_prompt_survives_gui_disconnect() {
+        let mut state = state(no_password);
+        let _ = state.handle(DaemonRequest::Connect { portal_index: 0 });
+        // Drop a GUI-like event receiver and spawn a fresh one; prompt state
+        // belongs to the daemon, not to the connection.
+        drop(std::mem::replace(
+            &mut state.events,
+            mpsc::unbounded_channel().1,
+        ));
+        let (tx, rx) = mpsc::unbounded_channel();
+        state.test_event_tx = tx;
+        state.events = rx;
+        assert_eq!(
+            state.pending_prompt,
+            Some(PendingPrompt::Password {
+                portal_index: 0,
+                remember: true
+            })
+        );
+        assert!(matches!(
+            state.handle(DaemonRequest::Disconnect),
+            DaemonResponse::Ok
+        ));
+    }
+
+    #[test]
+    fn challenge_event_sets_otp_prompt_and_survives_reconnect() {
+        let mut state = state(no_password);
+        state.challenge_event("Enter the one-time code".into());
+        let responses = state.drain_events();
+        assert!(
+            responses.contains(&DaemonResponse::Event(ConnEvent::Challenge(
+                "Enter the one-time code".into()
+            )))
+        );
+        assert_eq!(
+            state.pending_prompt,
+            Some(PendingPrompt::Otp {
+                message: "Enter the one-time code".into()
+            })
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        state.events = rx;
+        assert_eq!(
+            state.pending_prompt,
+            Some(PendingPrompt::Otp {
+                message: "Enter the one-time code".into()
+            })
+        );
+    }
+
+    #[test]
+    fn config_save_updates_portal_index() {
+        let mut state = state(no_password);
+        let mut config = sample_config();
+        config.portals.clear();
+        config.portals.push(PortalConfig {
+            portal: "vpn2.example.com".into(),
+            ..sample_config().portals.remove(0)
+        });
+        assert_eq!(
+            state.handle(DaemonRequest::ConfigSave(config)),
+            DaemonResponse::Ok
+        );
+        assert_eq!(state.config.portals.len(), 1);
+        assert!(matches!(
+            state.handle(DaemonRequest::Connect { portal_index: 1 }),
+            DaemonResponse::Error(_)
+        ));
+        assert!(matches!(
+            state.handle(DaemonRequest::Connect { portal_index: 0 }),
+            DaemonResponse::Error(_)
+        ));
+    }
+}

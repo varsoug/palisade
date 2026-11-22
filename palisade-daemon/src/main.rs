@@ -1,15 +1,17 @@
 //! Long-lived unprivileged daemon that owns the VPN session and tray icon
 //! when the GUI window is closed on Wayland.
 //!
-//! This task implements the IPC skeleton only: socket lifecycle, peer UID
-//! check, and request/response framing. Session ownership and tray behaviour
-//! are wired up by later tasks.
+//! This task owns the long-lived Session, config, and prompt state; the IPC
+//! listener accepts requests from disposable GUI windows.
 
 mod ipc;
+mod state;
 
 use std::io::{BufRead, BufReader, Write};
+use std::sync::{Arc, Mutex};
 
-use ipc::{decode_request, encode_response, socket_path, DaemonResponse};
+use ipc::{decode_request, encode_response, socket_path, DaemonRequest, DaemonResponse};
+use state::DaemonState;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -26,6 +28,10 @@ fn run() -> Result<(), String> {
 
     #[cfg(unix)]
     {
+        let shared = Arc::new(match DaemonState::new(palisade_core::AppConfig::load()) {
+            Ok(state) => Mutex::new(state),
+            Err(e) => return Err(format!("initialise daemon state: {e}")),
+        });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -38,7 +44,7 @@ fn run() -> Result<(), String> {
                 tokio::net::UnixListener::bind(&path).map_err(|e| format!("bind socket: {e}"))?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("protect socket: {e}"))?;
-            serve(listener).await
+            serve(listener, &shared).await
         })
     }
 
@@ -50,18 +56,16 @@ fn run() -> Result<(), String> {
 }
 
 #[cfg(unix)]
-async fn serve(listener: tokio::net::UnixListener) -> Result<(), String> {
+async fn serve(
+    listener: tokio::net::UnixListener,
+    shared: &Arc<Mutex<DaemonState>>,
+) -> Result<(), String> {
     loop {
         match listener.accept().await {
-            Ok((_stream, _)) => {
-                let std_stream = _stream
-                    .into_std()
-                    .map_err(|e| format!("accept stream: {e}"))?;
-                std_stream
-                    .set_nonblocking(false)
-                    .map_err(|e| format!("accept stream: {e}"))?;
+            Ok((stream, _)) => {
+                let shared = Arc::clone(shared);
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_client(std_stream) {
+                    if let Err(e) = handle_client(stream, &shared) {
                         eprintln!("palisade-daemon: connection error: {e}");
                     }
                 });
@@ -72,7 +76,16 @@ async fn serve(listener: tokio::net::UnixListener) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn handle_client(stream: std::os::unix::net::UnixStream) -> Result<(), String> {
+fn handle_client(
+    stream: tokio::net::UnixStream,
+    shared: &Arc<Mutex<DaemonState>>,
+) -> Result<(), String> {
+    let stream = stream
+        .into_std()
+        .map_err(|e| format!("accept stream: {e}"))?;
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("accept stream: {e}"))?;
     ipc::check_peer_uid(&stream)?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut writer = stream;
@@ -84,9 +97,21 @@ fn handle_client(stream: std::os::unix::net::UnixStream) -> Result<(), String> {
         if n == 0 {
             return Ok(());
         }
-        let response = match decode_request(line.trim_end()) {
-            Ok(request) => dispatch(request),
-            Err(e) => DaemonResponse::Error(format!("invalid request: {e}")),
+        let response = {
+            let mut state = shared.lock().unwrap();
+            for event in state.drain_events() {
+                writeln!(
+                    writer,
+                    "{}",
+                    encode_response(&event).map_err(|e| e.to_string())?
+                )
+                .map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())?;
+            }
+            match decode_request(line.trim_end()) {
+                Ok(request) => dispatch(request, &mut state),
+                Err(e) => DaemonResponse::Error(format!("invalid request: {e}")),
+            }
         };
         writeln!(
             writer,
@@ -96,6 +121,11 @@ fn handle_client(stream: std::os::unix::net::UnixStream) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
     }
+}
+
+#[cfg(unix)]
+fn dispatch(request: DaemonRequest, state: &mut DaemonState) -> DaemonResponse {
+    state.handle(request)
 }
 
 #[cfg(all(test, unix))]
@@ -124,6 +154,9 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::channel();
         let path_for_server = path.clone();
         let server = std::thread::spawn(move || {
+            let state = Arc::new(Mutex::new(
+                DaemonState::new(palisade_core::AppConfig::default()).unwrap(),
+            ));
             let runtime = runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -133,7 +166,7 @@ mod tests {
                 tokio::net::UnixListener::bind(&path_for_server).unwrap()
             };
             ready_tx.send(()).unwrap();
-            runtime.block_on(serve(listener)).ok();
+            runtime.block_on(serve(listener, &state)).ok();
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -154,7 +187,10 @@ mod tests {
         );
         assert_eq!(
             reply.trim_end(),
-            "{\"Error\":\"daemon operations are not implemented yet\"}"
+            encode_response(&DaemonResponse::State(
+                palisade_core::ConnState::Disconnected
+            ))
+            .unwrap()
         );
 
         drop(active);
@@ -163,12 +199,4 @@ mod tests {
         // The daemon accept loop runs until shutdown; leave it detached.
         drop(server);
     }
-}
-
-#[cfg(unix)]
-fn dispatch(_request: ipc::DaemonRequest) -> DaemonResponse {
-    // Session/config ownership arrives with the tray task. Until then the
-    // protocol is honest about unimplemented operations instead of pretending
-    // that state changed.
-    DaemonResponse::Error("daemon operations are not implemented yet".to_string())
 }
