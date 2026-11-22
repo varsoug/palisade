@@ -144,7 +144,9 @@ impl Tray for GpConnectTray {
     }
 
     /// Left click on the icon: bring the window up. Without this the icon only
-    /// opens a menu, which reads as "the icon does nothing".
+    /// opens a menu, which reads as "the icon does nothing". This is the
+    /// Direct-mode tray (X11 / no daemon); on Wayland the daemon owns the
+    /// icon and captures the XDG activation token before spawning a new GUI.
     fn activate(&mut self, _x: i32, _y: i32) {
         self.push(TrayAction::ShowWindow);
     }

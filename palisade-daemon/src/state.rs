@@ -37,9 +37,7 @@ pub struct DaemonState {
     save_config: fn(&AppConfig) -> io::Result<()>,
 }
 
-fn default_start_helper() {
-    start_helper_with_daemon_pid();
-}
+fn no_op_start_helper() {}
 
 fn default_keyring_password(portal: &str, username: &str) -> Option<String> {
     palisade_core::get_password(portal, username)
@@ -53,7 +51,7 @@ impl DaemonState {
     pub fn new(config: AppConfig) -> io::Result<Self> {
         Self::new_with(
             config,
-            default_start_helper,
+            no_op_start_helper,
             default_keyring_password,
             default_save_config,
         )

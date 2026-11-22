@@ -15,6 +15,8 @@ serde.workspace = true
 serde_json = "1"
 tokio = { workspace = true, features = ["net", "rt", "io-util"] }
 tracing = "0.1"
+ksni = { version = "0.3", features = ["blocking"] }
+png = "0.18.1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["socket", "user"] }

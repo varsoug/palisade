@@ -6,6 +6,7 @@
 
 mod ipc;
 mod state;
+mod tray;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -25,7 +26,6 @@ struct EventLog {
     events: RwLock<VecDeque<DaemonResponse>>,
     next_id: u64,
 }
-
 impl EventLog {
     fn new() -> Self {
         Self {
@@ -86,6 +86,25 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let path = socket_path().ok_or("XDG_RUNTIME_DIR is not set")?;
+    // Another daemon may already own the socket; never unlink a live one.
+    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+        return Ok(());
+    }
+    let config = palisade_core::AppConfig::load();
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let want_tray = wayland && config.settings.close_to_tray;
+    let daemon_tray = if want_tray {
+        let tray = tray::TrayHandle::start()
+            .ok_or("no StatusNotifier host: close-to-tray is unavailable")?;
+        Some(Arc::new(tray))
+    } else {
+        None
+    };
+
+    // Owned for the daemon's lifetime: the root helper watches the daemon PID,
+    // not a transient GUI's, and disconnects only when the daemon exits.
+    #[cfg(unix)]
+    let _helper = state::start_helper_with_daemon_pid();
 
     #[cfg(unix)]
     {
@@ -109,6 +128,10 @@ fn run() -> Result<(), String> {
             let pump_state = Arc::clone(&shared);
             let pump_events = Arc::clone(&events);
             std::thread::spawn(move || pump_events_loop(pump_state, pump_events));
+            if let Some(tray) = daemon_tray {
+                let tray_state = Arc::clone(&shared);
+                std::thread::spawn(move || tray_loop(tray_state, tray));
+            }
             serve(listener, &shared, events).await
         })
     }
@@ -141,6 +164,67 @@ fn pump_events_loop(shared: Arc<Mutex<DaemonState>>, events: Arc<Mutex<EventLog>
     }
 }
 #[cfg(unix)]
+fn tray_loop(shared: Arc<Mutex<DaemonState>>, tray: Arc<tray::TrayHandle>) {
+    loop {
+        {
+            let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = state.session.state();
+            tray.set_state(tray::TrayState::from_conn(&conn));
+        }
+        for action in tray.take_actions() {
+            use tray::ActionKind;
+            match action.kind {
+                ActionKind::ShowWindow => spawn_gui(action.token.as_deref()),
+                ActionKind::Connect => {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(idx) = state
+                        .config
+                        .last_portal
+                        .filter(|&i| i < state.config.portals.len())
+                    {
+                        let _ = state.handle(ipc::DaemonRequest::Connect { portal_index: idx });
+                    }
+                }
+                ActionKind::Disconnect => {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = state.handle(ipc::DaemonRequest::Disconnect);
+                }
+                ActionKind::Quit => {
+                    {
+                        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = state.handle(ipc::DaemonRequest::Disconnect);
+                    }
+                    std::process::exit(0);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Spawn a fresh GUI window from the tray. The XDG activation token must be
+/// handed to the new process before it creates its Wayland surface.
+#[cfg(unix)]
+fn spawn_gui(token: Option<&str>) {
+    use std::process::Command;
+
+    let gui = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("palisade")));
+    let Some(gui) = gui else {
+        tracing::info!("cannot locate the palisade GUI binary");
+        return;
+    };
+    let mut command = Command::new(gui);
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    if let Err(e) = command.spawn() {
+        tracing::info!("cannot reopen GUI from tray: {e}");
+    }
+}
+
+#[cfg(unix)]
 async fn serve(
     listener: tokio::net::UnixListener,
     shared: &Arc<Mutex<DaemonState>>,
@@ -149,6 +233,10 @@ async fn serve(
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                if let Err(e) = ipc::check_peer_tokio_uid(&stream) {
+                    eprintln!("palisade-daemon: rejecting client: {e}");
+                    continue;
+                }
                 let shared = Arc::clone(shared);
                 let events = Arc::clone(&events);
                 std::thread::spawn(move || {
@@ -174,11 +262,13 @@ fn handle_client(
     stream
         .set_nonblocking(false)
         .map_err(|e| format!("accept stream: {e}"))?;
-    ipc::check_peer_uid(&stream)?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut writer = stream;
     let mut line = String::new();
     let mut cursor = 0u64;
+    // The first request from a freshly spawned GUI is normally GetState. It
+    // also flushes any event published before this client connected.
+    relay_events(&events, &mut cursor, &mut writer)?;
 
     loop {
         line.clear();

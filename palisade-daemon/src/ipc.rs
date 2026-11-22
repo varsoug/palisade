@@ -142,18 +142,35 @@ pub fn socket_path() -> Option<std::path::PathBuf> {
 
 /// Reject connections from another user. The socket is also mode 0600, but
 /// `SO_PEERCRED` is the authoritative check (it also covers inherited fds).
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub fn check_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<(), String> {
-    use nix::sys::socket::getsockopt;
-    use nix::sys::socket::sockopt::PeerCredentials;
+    check_peer_credentials(|| {
+        use nix::sys::socket::getsockopt;
+        use nix::sys::socket::sockopt::PeerCredentials;
+        getsockopt(stream, PeerCredentials)
+            .map(|c| c.uid())
+            .map_err(|e| e.to_string())
+    })
+}
 
+/// Reject a tokio client from another user before it can issue a request.
+#[cfg(unix)]
+pub fn check_peer_tokio_uid(stream: &tokio::net::UnixStream) -> Result<(), String> {
+    check_peer_credentials(|| {
+        stream
+            .peer_cred()
+            .map(|c| c.uid())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[cfg(unix)]
+fn check_peer_credentials(f: impl FnOnce() -> Result<u32, String>) -> Result<(), String> {
     let expected = nix::unistd::getuid();
-    let peer = getsockopt(stream, PeerCredentials).map_err(|e| format!("peer credentials: {e}"))?;
-    if peer.uid() != expected.as_raw() {
+    let peer = f().map_err(|e| format!("peer credentials: {e}"))?;
+    if peer != expected.as_raw() {
         return Err(format!(
-            "peer uid {} is not the current user {}",
-            peer.uid(),
-            expected
+            "peer uid {peer} is not the current user {expected}"
         ));
     }
     Ok(())
@@ -328,6 +345,18 @@ mod tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         // Keep b alive so a's peer remains valid.
         assert!(super::check_peer_uid(&a).is_ok());
+        let (client_std, server_std) = std::os::unix::net::UnixStream::pair().unwrap();
+        client_std.set_nonblocking(true).unwrap();
+        server_std.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let client = tokio::net::UnixStream::from_std(client_std).unwrap();
+        let server = tokio::net::UnixStream::from_std(server_std).unwrap();
+        assert!(super::check_peer_tokio_uid(&client).is_ok());
+        drop(server);
         drop(b);
     }
 }

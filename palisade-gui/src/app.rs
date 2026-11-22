@@ -6,8 +6,30 @@ use palisade_core::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::daemon_client::{DaemonClient, DaemonRequest, DaemonResponse};
+
 const MAX_LOG_LINES: usize = 500;
 const SHOW_LOG_LINES: usize = 60;
+
+/// How this GUI owns (or shares) the VPN session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    /// GUI owns Session and the tray, as before (X11 / no tray / no flag).
+    Direct,
+    /// Long-lived daemon owns Session and the tray; this window is disposable.
+    DaemonClient,
+}
+
+/// The daemon mode is used only where hiding a Wayland window cannot work and
+/// a StatusNotifier host can bring the app back. Everywhere else the verified
+/// Direct path stays in charge.
+pub fn choose_mode(close_to_tray: bool, has_sni_host: bool, wayland: bool) -> RunMode {
+    if close_to_tray && has_sni_host && wayland {
+        RunMode::DaemonClient
+    } else {
+        RunMode::Direct
+    }
+}
 
 /// Remove ANSI escape sequences (CSI and OSC) from one line of child output.
 fn strip_ansi(line: &str) -> String {
@@ -53,9 +75,14 @@ fn strip_ansi(line: &str) -> String {
 
 pub struct GpConnect {
     config: AppConfig,
-    session: Session,
+    /// Direct session; `None` in daemon-client mode (the daemon owns it).
+    session: Option<Session>,
+    /// Client of the long-lived daemon; `None` in Direct mode.
+    daemon: Option<DaemonClient>,
+    mode: RunMode,
     state: ConnState,
-    events: UnboundedReceiver<ConnEvent>,
+    /// Direct event channel; unused in daemon mode.
+    events: Option<UnboundedReceiver<ConnEvent>>,
     logs: VecDeque<String>,
     /// Current connection stage ("Retrieving configuration…"), if any.
     stage: Option<String>,
@@ -140,13 +167,17 @@ impl PortalEditor {
 }
 
 impl GpConnect {
+    /// Direct-mode constructor. `main` decides the mode after loading config
+    /// and probing the tray, then calls `with_daemon_client` for daemon mode.
     pub fn new(config: AppConfig, session: Session, events: UnboundedReceiver<ConnEvent>) -> Self {
         let selected = config.last_portal.filter(|&i| i < config.portals.len());
         Self {
             config,
-            session,
+            session: Some(session),
+            daemon: None,
+            mode: RunMode::Direct,
             state: ConnState::Disconnected,
-            events,
+            events: Some(events),
             logs: VecDeque::new(),
             stage: None,
             password_prompt: None,
@@ -159,6 +190,82 @@ impl GpConnect {
             quitting: false,
             tab: None,
             startup_connect_done: false,
+        }
+    }
+
+    /// Build a client-mode app without spawning a Session: the daemon owns it.
+    pub fn from_daemon(daemon: DaemonClient, config: AppConfig) -> Self {
+        let selected = config.last_portal.filter(|&i| i < config.portals.len());
+        Self {
+            config,
+            session: None,
+            daemon: Some(daemon),
+            mode: RunMode::DaemonClient,
+            state: ConnState::Disconnected,
+            events: None,
+            logs: VecDeque::new(),
+            stage: None,
+            password_prompt: None,
+            challenge_prompt: None,
+            editor: None,
+            selected,
+            status_message: None,
+            tray: None,
+            hidden_to_tray: false,
+            quitting: false,
+            tab: None,
+            startup_connect_done: false,
+        }
+    }
+
+    /// Send a request to the daemon, applying any events it relays ahead of
+    /// the reply. Returns the reply's error message, if any.
+    fn daemon_request(&mut self, request: DaemonRequest) -> Result<DaemonResponse, String> {
+        let Some(daemon) = self.daemon.as_mut() else {
+            return Err("not connected to the daemon".into());
+        };
+        let mut reply = daemon.request(&request)?;
+        let mut events = Vec::new();
+        while let DaemonResponse::Event(event) = reply {
+            events.push(event);
+            reply = daemon.read_response()?;
+        }
+        for event in events {
+            self.apply_event(event);
+        }
+        if let DaemonResponse::State(state) = &reply {
+            self.state = state.clone();
+        }
+        Ok(reply)
+    }
+
+    fn daemon_error(&mut self, reply: &DaemonResponse) {
+        if let DaemonResponse::Error(e) = reply {
+            self.status_message = Some(e.clone());
+        }
+    }
+
+    fn disconnect(&mut self) {
+        match self.mode {
+            RunMode::Direct => {
+                if let Some(session) = &self.session {
+                    session.disconnect();
+                }
+            }
+            RunMode::DaemonClient => {
+                let _ = self.daemon_request(DaemonRequest::Disconnect);
+            }
+        }
+    }
+
+    fn save_config(&mut self) {
+        if self.mode == RunMode::DaemonClient {
+            let config = self.config.clone();
+            let _ = self.daemon_request(DaemonRequest::ConfigSave(config));
+            return;
+        }
+        if let Err(e) = self.config.save() {
+            self.status_message = Some(format!("Failed to save config: {e}"));
         }
     }
 
@@ -176,8 +283,18 @@ impl GpConnect {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if !self.config.settings.close_to_tray || self.tray.is_none() {
+        if !self.config.settings.close_to_tray {
             return;
+        }
+        if self.mode == RunMode::Direct && self.tray.is_none() {
+            return;
+        }
+        if self.mode == RunMode::DaemonClient {
+            // The daemon owns Session, the tray and the root helper. A fresh
+            // GUI process can be spawned from the tray activation later.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tracing::info!("closing GUI window; the daemon keeps the session alive");
+            std::process::exit(0);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         // X11 honours Visible(false); Wayland treats it as a no-op, so the
@@ -265,33 +382,32 @@ impl GpConnect {
                         }
                     }
                 }
-                TrayAction::Disconnect => self.session.disconnect(),
+                TrayAction::Disconnect => self.disconnect(),
             }
         }
     }
 
-    fn drain_events(&mut self) {
-        while let Ok(ev) = self.events.try_recv() {
-            match ev {
-                ConnEvent::State(s) => {
-                    self.stage = None;
-                    self.state = s;
+    /// Apply one `ConnEvent` to the UI state. Shared by the Direct channel and
+    /// the daemon's relayed events.
+    fn apply_event(&mut self, ev: ConnEvent) {
+        match ev {
+            ConnEvent::State(s) => {
+                self.stage = None;
+                self.state = s;
+            }
+            ConnEvent::Stage(s) => self.stage = Some(s),
+            ConnEvent::Challenge(msg) => {
+                if self.challenge_prompt.is_none() {
+                    self.challenge_prompt = Some((msg, String::new()));
                 }
-                ConnEvent::Stage(s) => self.stage = Some(s),
-                ConnEvent::Challenge(msg) => {
-                    if self.challenge_prompt.is_none() {
-                        self.challenge_prompt = Some((msg, String::new()));
-                    }
-                }
-                ConnEvent::Log(l) => {
-                    // gpclient identifies entered characters by redrawing the
-                    // prompt ("? Password: ***" + cursor moves), not by echoing
-                    // them, so the old password never appears — but the control
-                    // codes make the log unreadable.
-                    let l = strip_ansi(&l);
-                    if l.trim().is_empty() {
-                        continue;
-                    }
+            }
+            ConnEvent::Log(l) => {
+                // gpclient identifies entered characters by redrawing the
+                // prompt ("? Password: ***" + cursor moves), not by echoing
+                // them, so the old password never appears — but the control
+                // codes make the log unreadable.
+                let l = strip_ansi(&l);
+                if !l.trim().is_empty() {
                     self.logs.push_back(l);
                     while self.logs.len() > MAX_LOG_LINES {
                         self.logs.pop_front();
@@ -301,18 +417,59 @@ impl GpConnect {
         }
     }
 
+    /// Drain Direct-mode session events; in daemon mode send a `GetState`
+    /// request every frame. Event delivery is driven by the client request
+    /// cycle, so a connected-but-silent GUI would otherwise miss OTP
+    /// challenges that arrive after the window opened.
+    fn drain_events(&mut self) {
+        if self.mode == RunMode::DaemonClient {
+            let reply = self.daemon_request(DaemonRequest::GetState);
+            if let Ok(reply) = reply {
+                self.daemon_error(&reply);
+            }
+            return;
+        }
+        let events: Vec<ConnEvent> = self
+            .events
+            .as_mut()
+            .map(|rx| std::iter::from_fn(|| rx.try_recv().ok()).collect())
+            .unwrap_or_default();
+        for event in events {
+            self.apply_event(event);
+        }
+    }
+
     fn start_connect(&mut self, idx: usize) {
         let Some(portal) = self.config.portals.get(idx).cloned() else {
             return;
         };
         self.config.last_portal = Some(idx);
-        let _ = self.config.save();
+        self.save_config();
 
         if portal.auth == AuthMode::Password {
+            if self.mode == RunMode::DaemonClient {
+                // No password on the wire: if the keyring already has it the
+                // daemon reads it itself; otherwise the GUI prompts and
+                // stores it first (see password_window).
+                if get_password(&portal.portal, &portal.username).is_some() {
+                    self.status_message = None;
+                    let reply = self.daemon_request(DaemonRequest::Connect { portal_index: idx });
+                    if let Ok(reply) = reply {
+                        self.daemon_error(&reply);
+                    }
+                } else {
+                    self.password_prompt = Some((idx, String::new(), true));
+                    self.status_message =
+                        Some("Daemon mode requires saving the password in the OS keyring".into());
+                }
+                return;
+            }
             if let Some(pw) = get_password(&portal.portal, &portal.username) {
                 self.status_message = None;
                 let bin = self.bin_for(&portal.backend);
-                let _ = self.session.connect(portal, Some(pw), bin);
+                if let Some(session) = &self.session {
+                    let _ = session.connect(portal, Some(pw), bin);
+                }
                 return;
             }
             // Not in the keyring: prompt, with an option to store it.
@@ -320,20 +477,24 @@ impl GpConnect {
             return;
         }
 
+        if self.mode == RunMode::DaemonClient {
+            self.status_message = Some("Waiting for browser authentication…".into());
+            let reply = self.daemon_request(DaemonRequest::Connect { portal_index: idx });
+            if let Ok(reply) = reply {
+                self.daemon_error(&reply);
+            }
+            return;
+        }
         self.status_message = Some("Waiting for browser authentication…".into());
         let bin = self.bin_for(&portal.backend);
-        let _ = self.session.connect(portal, None, bin);
+        if let Some(session) = &self.session {
+            let _ = session.connect(portal, None, bin);
+        }
     }
 
     /// Binary from settings for `backend` (None = find it on PATH).
     fn bin_for(&self, backend: &Backend) -> Option<std::path::PathBuf> {
         self.config.settings.bin_for(backend)
-    }
-
-    fn save_config(&mut self) {
-        if let Err(e) = self.config.save() {
-            self.status_message = Some(format!("Failed to save config: {e}"));
-        }
     }
 }
 
@@ -398,7 +559,7 @@ impl eframe::App for GpConnect {
                 .corner_radius(4.0);
             if ui.add(button).clicked() {
                 if busy {
-                    self.session.disconnect();
+                    self.disconnect();
                 } else if let Some(idx) = self.selected {
                     self.start_connect(idx);
                 }
@@ -584,11 +745,16 @@ impl eframe::App for GpConnect {
         self.editor_window(ctx);
     }
 
-    /// Closing the window ends the VPN too, so no root client is left owning
-    /// the tun device after the app is gone.
+    /// In Direct mode closing the window ends the VPN too, so no root client
+    /// is left owning the tun device after the app is gone. In daemon mode
+    /// the daemon owns the session and must not be torn down by a window close.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.mode == RunMode::DaemonClient {
+            tracing::info!("exiting GUI window; the daemon keeps the session alive");
+            return;
+        }
         tracing::info!("exiting: tearing down the VPN session");
-        self.session.disconnect();
+        self.disconnect();
     }
 }
 
@@ -727,11 +893,33 @@ impl GpConnect {
         if done {
             if let Some((idx, pw, remember)) = self.password_prompt.take() {
                 if let Some(portal) = self.config.portals.get(idx).cloned() {
+                    if self.mode == RunMode::DaemonClient {
+                        // No password on the wire. Daemon mode requires the
+                        // keyring, so store before asking the daemon to connect.
+                        if !remember {
+                            self.status_message = Some(
+                                "Daemon mode requires saving the password in the OS keyring".into(),
+                            );
+                            return;
+                        }
+                        if let Err(e) = store_password(&portal.portal, &portal.username, &pw) {
+                            self.status_message = Some(format!("Cannot store password: {e}"));
+                            return;
+                        }
+                        let reply =
+                            self.daemon_request(DaemonRequest::Connect { portal_index: idx });
+                        if let Ok(reply) = reply {
+                            self.daemon_error(&reply);
+                        }
+                        return;
+                    }
                     if remember {
                         let _ = store_password(&portal.portal, &portal.username, &pw);
                     }
                     let bin = self.config.settings.bin_for(&portal.backend);
-                    let _ = self.session.connect(portal, Some(pw), bin);
+                    if let Some(session) = &self.session {
+                        let _ = session.connect(portal, Some(pw), bin);
+                    }
                 }
             }
         }
@@ -768,7 +956,14 @@ impl GpConnect {
 
         if submit {
             if let Some((_, code)) = self.challenge_prompt.take() {
-                let _ = self.session.respond(&code);
+                if self.mode == RunMode::DaemonClient {
+                    let reply = self.daemon_request(DaemonRequest::Respond(code));
+                    if let Ok(reply) = reply {
+                        self.daemon_error(&reply);
+                    }
+                } else if let Some(session) = &self.session {
+                    let _ = session.respond(&code);
+                }
             }
         }
         if !open {
@@ -873,6 +1068,27 @@ impl GpConnect {
 #[cfg(test)]
 mod tests {
     use super::strip_ansi;
+    use super::{choose_mode, RunMode};
+
+    #[test]
+    fn choose_mode_direct_without_flag() {
+        assert_eq!(choose_mode(false, true, true), RunMode::Direct);
+    }
+
+    #[test]
+    fn choose_mode_direct_without_sni() {
+        assert_eq!(choose_mode(true, false, true), RunMode::Direct);
+    }
+
+    #[test]
+    fn choose_mode_daemon_on_wayland_with_tray() {
+        assert_eq!(choose_mode(true, true, true), RunMode::DaemonClient);
+    }
+
+    #[test]
+    fn choose_mode_direct_on_x11_with_tray() {
+        assert_eq!(choose_mode(true, true, false), RunMode::Direct);
+    }
 
     #[test]
     fn strips_csi_and_osc_sequences() {

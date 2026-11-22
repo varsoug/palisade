@@ -66,7 +66,9 @@ config, and the OS keyring.
   socket. All subsequent connect/disconnect/reconnect commands reuse that
   process, so there is only one authentication dialog. The helper reads
   trusted backend paths from `/usr/local/etc/palisade-helper.json`.
-  `packaging/linux/` contains the polkit policy and installers.
+  `packaging/linux/` contains the polkit policy and installers. The root helper
+is started by `palisade` in Direct mode and by `palisade-daemon` in daemon
+mode (Wayland + close-to-tray + SNI host), so it survives GUI window closes.
 - `docs/protocol-notes.md` — REA-backed reverse-engineering notes from the
   official GlobalProtect 5.2.13-48 installers in `win_mac_binaries/` (kept
   out of git; `win_mac_binaries/re/` is the extraction scratch dir).

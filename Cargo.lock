@@ -2410,8 +2410,10 @@ dependencies = [
 name = "palisade-daemon"
 version = "0.1.0"
 dependencies = [
+ "ksni",
  "nix",
  "palisade-core",
+ "png",
  "serde",
  "serde_json",
  "tokio",
@@ -2430,6 +2432,8 @@ dependencies = [
  "libc",
  "palisade-core",
  "png",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
