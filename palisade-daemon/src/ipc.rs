@@ -110,7 +110,7 @@ pub enum DaemonRequest {
     GetState,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub enum DaemonResponse {
     #[serde(deserialize_with = "deserialize_strict_conn_state")]

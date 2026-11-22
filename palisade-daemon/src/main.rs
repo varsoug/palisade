@@ -7,11 +7,72 @@
 mod ipc;
 mod state;
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
-use ipc::{decode_request, encode_response, socket_path, DaemonRequest, DaemonResponse};
+use ipc::{decode_request, encode_response, socket_path, DaemonResponse};
 use state::DaemonState;
+
+/// Enough history for a GUI that reconnects after all windows were closed to
+/// still see the OTP challenge that arrived while nobody was listening.
+const EVENT_BACKLOG: usize = 256;
+
+/// daemon-owned event history; every client reads from its own cursor, so a
+/// slow or closed GUI never consumes events for the others.
+#[derive(Default)]
+struct EventLog {
+    events: RwLock<VecDeque<DaemonResponse>>,
+    next_id: u64,
+}
+
+impl EventLog {
+    fn new() -> Self {
+        Self {
+            events: RwLock::new(VecDeque::new()),
+            next_id: 0,
+        }
+    }
+
+    /// Non-destructive view for tests checking that the pump has published.
+    #[cfg(test)]
+    fn peek(&self) -> Vec<DaemonResponse> {
+        self.events
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn publish(&mut self, responses: Vec<DaemonResponse>) {
+        let mut events = self.events.write().unwrap_or_else(|e| e.into_inner());
+        for response in responses {
+            self.next_id += 1;
+            if events.len() == EVENT_BACKLOG {
+                events.pop_front();
+            }
+            events.push_back(response);
+        }
+    }
+
+    fn since(&self, cursor: &mut u64) -> Vec<DaemonResponse> {
+        let events = self.events.read().unwrap_or_else(|e| e.into_inner());
+        let oldest = self.next_id.saturating_sub(events.len() as u64);
+        if *cursor < oldest {
+            *cursor = oldest;
+        }
+        let mut out = Vec::new();
+        for (offset, event) in events.iter().enumerate() {
+            let id = oldest + offset as u64;
+            if id >= *cursor {
+                out.push(event.clone());
+                *cursor = id + 1;
+            }
+        }
+        out
+    }
+}
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -44,7 +105,11 @@ fn run() -> Result<(), String> {
                 tokio::net::UnixListener::bind(&path).map_err(|e| format!("bind socket: {e}"))?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("protect socket: {e}"))?;
-            serve(listener, &shared).await
+            let events = Arc::new(Mutex::new(EventLog::new()));
+            let pump_state = Arc::clone(&shared);
+            let pump_events = Arc::clone(&events);
+            std::thread::spawn(move || pump_events_loop(pump_state, pump_events));
+            serve(listener, &shared, events).await
         })
     }
 
@@ -56,16 +121,38 @@ fn run() -> Result<(), String> {
 }
 
 #[cfg(unix)]
+fn pump_events_loop(shared: Arc<Mutex<DaemonState>>, events: Arc<Mutex<EventLog>>) {
+    loop {
+        let drained = {
+            let mut state = match shared.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            state.drain_events(EVENT_BACKLOG)
+        };
+        if !drained.is_empty() {
+            let mut log = match events.lock() {
+                Ok(log) => log,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            log.publish(drained);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+#[cfg(unix)]
 async fn serve(
     listener: tokio::net::UnixListener,
     shared: &Arc<Mutex<DaemonState>>,
+    events: Arc<Mutex<EventLog>>,
 ) -> Result<(), String> {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let shared = Arc::clone(shared);
+                let events = Arc::clone(&events);
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_client(stream, &shared) {
+                    if let Err(e) = handle_client(stream, &shared, events) {
                         eprintln!("palisade-daemon: connection error: {e}");
                     }
                 });
@@ -79,6 +166,7 @@ async fn serve(
 fn handle_client(
     stream: tokio::net::UnixStream,
     shared: &Arc<Mutex<DaemonState>>,
+    events: Arc<Mutex<EventLog>>,
 ) -> Result<(), String> {
     let stream = stream
         .into_std()
@@ -90,42 +178,64 @@ fn handle_client(
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut writer = stream;
     let mut line = String::new();
+    let mut cursor = 0u64;
 
     loop {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+
+        // Nothing below holds the daemon-wide mutex while writing to the
+        // socket: a slow client must never block the other clients.
+        relay_events(&events, &mut cursor, &mut writer)?;
+
         if n == 0 {
             return Ok(());
         }
         let response = {
-            let mut state = shared.lock().unwrap();
-            for event in state.drain_events() {
-                writeln!(
-                    writer,
-                    "{}",
-                    encode_response(&event).map_err(|e| e.to_string())?
-                )
-                .map_err(|e| e.to_string())?;
-                writer.flush().map_err(|e| e.to_string())?;
-            }
+            let mut state = match shared.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             match decode_request(line.trim_end()) {
-                Ok(request) => dispatch(request, &mut state),
+                Ok(request) => state.handle(request),
                 Err(e) => DaemonResponse::Error(format!("invalid request: {e}")),
             }
         };
-        writeln!(
-            writer,
-            "{}",
-            encode_response(&response).map_err(|e| e.to_string())?
-        )
-        .map_err(|e| e.to_string())?;
-        writer.flush().map_err(|e| e.to_string())?;
+        write_response(&mut writer, response)?;
     }
 }
 
 #[cfg(unix)]
-fn dispatch(request: DaemonRequest, state: &mut DaemonState) -> DaemonResponse {
-    state.handle(request)
+fn relay_events(
+    events: &Arc<Mutex<EventLog>>,
+    cursor: &mut u64,
+    writer: &mut std::os::unix::net::UnixStream,
+) -> Result<(), String> {
+    let pending = {
+        let log = match events.lock() {
+            Ok(log) => log,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        log.since(cursor)
+    };
+    for event in pending {
+        write_response(writer, event)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_response(
+    writer: &mut std::os::unix::net::UnixStream,
+    response: DaemonResponse,
+) -> Result<(), String> {
+    writeln!(
+        writer,
+        "{}",
+        encode_response(&response).map_err(|e| e.to_string())?
+    )
+    .map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())
 }
 
 #[cfg(all(test, unix))]
@@ -165,8 +275,12 @@ mod tests {
                 let _guard = runtime.enter();
                 tokio::net::UnixListener::bind(&path_for_server).unwrap()
             };
+            let events = Arc::new(Mutex::new(EventLog::new()));
+            let pump_state = Arc::clone(&state);
+            let pump_events = Arc::clone(&events);
+            std::thread::spawn(move || pump_events_loop(pump_state, pump_events));
             ready_tx.send(()).unwrap();
-            runtime.block_on(serve(listener, &state)).ok();
+            runtime.block_on(serve(listener, &state, events)).ok();
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -197,6 +311,91 @@ mod tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_dir_all(&dir).ok();
         // The daemon accept loop runs until shutdown; leave it detached.
+        drop(server);
+    }
+
+    #[test]
+    fn challenge_reaches_gui_that_reconnects_after_all_windows_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-daemon-otp-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sock");
+
+        let state = Arc::new(Mutex::new(
+            DaemonState::new(palisade_core::AppConfig::default()).unwrap(),
+        ));
+        let runtime = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = {
+            let _guard = runtime.enter();
+            tokio::net::UnixListener::bind(&path).unwrap()
+        };
+        let events = Arc::new(Mutex::new(EventLog::new()));
+        let pump_state = Arc::clone(&state);
+        let pump_events = Arc::clone(&events);
+        std::thread::spawn(move || pump_events_loop(pump_state, pump_events));
+
+        // A challenge arrives while every GUI window is closed and no client
+        // is connected to read it.
+        state.lock().unwrap().challenge_event("Enter OTP".into());
+        let mut published = false;
+        for _ in 0..50 {
+            let log = events.lock().unwrap();
+            if log.peek().iter().any(|response| {
+                matches!(
+                    response,
+                    DaemonResponse::Event(palisade_core::ConnEvent::Challenge(_))
+                )
+            }) {
+                published = true;
+                break;
+            }
+            drop(log);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            published,
+            "pump must publish challenges while no GUI is open"
+        );
+        assert_eq!(
+            state.lock().unwrap().pending_prompt,
+            Some(state::PendingPrompt::Otp {
+                message: "Enter OTP".into()
+            })
+        );
+
+        let server = std::thread::spawn(move || {
+            runtime.block_on(serve(listener, &state, events)).ok();
+        });
+
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
+        client.write_all(b"{\"GetState\":null}\n").unwrap();
+        client.flush().unwrap();
+        // The challenge must reach the client as a normal event response.
+        let challenge = encode_response(&DaemonResponse::Event(
+            palisade_core::ConnEvent::Challenge("Enter OTP".into()),
+        ))
+        .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut reply = String::new();
+        let n = reader.read_line(&mut reply).unwrap();
+        assert!(n > 0, "reconnecting GUI must receive a reply");
+        assert_eq!(reply.trim_end(), challenge);
+
+        drop(client);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
         drop(server);
     }
 }

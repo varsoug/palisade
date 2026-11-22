@@ -90,9 +90,10 @@ impl DaemonState {
                 DaemonResponse::Ok
             }
             DaemonRequest::Respond(answer) => {
-                if self.pending_prompt.take().is_none() {
-                    return DaemonResponse::Error("no prompt is pending".into());
+                if !matches!(self.pending_prompt, Some(PendingPrompt::Otp { .. })) {
+                    return DaemonResponse::Error("no OTP prompt is pending".into());
                 }
+                self.pending_prompt = None;
                 match self.session.respond(&answer) {
                     Ok(()) => DaemonResponse::Ok,
                     Err(e) => DaemonResponse::Error(e),
@@ -121,7 +122,7 @@ impl DaemonState {
                 None => {
                     self.pending_prompt = Some(PendingPrompt::Password {
                         portal_index,
-                        remember: true,
+                        remember: portal.reuse_credentials,
                     });
                     return DaemonResponse::Error(format!(
                         "no password stored for portal {portal_index}; store it in the OS keyring and retry"
@@ -142,9 +143,12 @@ impl DaemonState {
     }
 
     /// Drain parsed session events into IPC responses, keeping prompt state.
-    pub fn drain_events(&mut self) -> Vec<DaemonResponse> {
+    pub fn drain_events(&mut self, limit: usize) -> Vec<DaemonResponse> {
         let mut responses = Vec::new();
-        while let Ok(event) = self.events.try_recv() {
+        while responses.len() < limit {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
             if let ConnEvent::Challenge(message) = &event {
                 if self.pending_prompt.is_none() {
                     self.pending_prompt = Some(PendingPrompt::Otp {
@@ -243,8 +247,30 @@ mod tests {
         Ok(())
     }
 
+    fn state_with_config(
+        config: AppConfig,
+        keyring: fn(&str, &str) -> Option<String>,
+    ) -> DaemonState {
+        DaemonState::new_with(config, no_helper, keyring, no_save).unwrap()
+    }
+
     fn state(keyring: fn(&str, &str) -> Option<String>) -> DaemonState {
-        DaemonState::new_with(sample_config(), no_helper, keyring, no_save).unwrap()
+        state_with_config(sample_config(), keyring)
+    }
+
+    /// Two portals: index 0 is the original, index 1 is a distinct portal
+    /// that a `ConfigSave` test can retain.
+    fn two_portal_config() -> AppConfig {
+        let mut config = sample_config();
+        config.portals.push(PortalConfig {
+            name: "Other".into(),
+            portal: "vpn2.example.com".into(),
+            username: "bob".into(),
+            auth: AuthMode::Password,
+            backend: Backend::Gpclient,
+            reuse_credentials: false,
+        });
+        config
     }
 
     #[test]
@@ -271,6 +297,63 @@ mod tests {
             Some(PendingPrompt::Password {
                 portal_index: 0,
                 remember: true
+            })
+        );
+    }
+
+    #[test]
+    fn respond_is_rejected_for_password_prompt() {
+        let mut state = state(no_password);
+        assert!(matches!(
+            state.handle(DaemonRequest::Connect { portal_index: 0 }),
+            DaemonResponse::Error(_)
+        ));
+        // A client must never be able to supply a password through Respond,
+        // even when a password prompt is pending.
+        assert_eq!(
+            state.handle(DaemonRequest::Respond("hunter2".into())),
+            DaemonResponse::Error("no OTP prompt is pending".into())
+        );
+        assert_eq!(
+            state.pending_prompt,
+            Some(PendingPrompt::Password {
+                portal_index: 0,
+                remember: true
+            })
+        );
+    }
+
+    #[test]
+    fn respond_is_accepted_only_for_otp_prompt() {
+        let mut state = state(no_password);
+        assert_eq!(
+            state.handle(DaemonRequest::Respond("123456".into())),
+            DaemonResponse::Error("no OTP prompt is pending".into())
+        );
+        state.challenge_event("Enter the one-time code".into());
+        let _ = state.drain_events(256);
+        assert_eq!(
+            state.handle(DaemonRequest::Respond("123456".into())),
+            DaemonResponse::Ok
+        );
+        assert!(state.pending_prompt.is_none());
+        assert_eq!(
+            state.handle(DaemonRequest::Respond("654321".into())),
+            DaemonResponse::Error("no OTP prompt is pending".into())
+        );
+    }
+
+    #[test]
+    fn missing_password_honors_reuse_credentials() {
+        let mut config = sample_config();
+        config.portals[0].reuse_credentials = false;
+        let mut state = state_with_config(config, no_password);
+        let _ = state.handle(DaemonRequest::Connect { portal_index: 0 });
+        assert_eq!(
+            state.pending_prompt,
+            Some(PendingPrompt::Password {
+                portal_index: 0,
+                remember: false
             })
         );
     }
@@ -313,7 +396,7 @@ mod tests {
     fn challenge_event_sets_otp_prompt_and_survives_reconnect() {
         let mut state = state(no_password);
         state.challenge_event("Enter the one-time code".into());
-        let responses = state.drain_events();
+        let responses = state.drain_events(256);
         assert!(
             responses.contains(&DaemonResponse::Event(ConnEvent::Challenge(
                 "Enter the one-time code".into()
@@ -337,25 +420,26 @@ mod tests {
 
     #[test]
     fn config_save_updates_portal_index() {
-        let mut state = state(no_password);
-        let mut config = sample_config();
-        config.portals.clear();
-        config.portals.push(PortalConfig {
-            portal: "vpn2.example.com".into(),
-            ..sample_config().portals.remove(0)
-        });
+        let config = two_portal_config();
+        let mut expected = config.clone();
+        expected.portals.remove(0);
+        let mut state = state_with_config(config, stored_password);
         assert_eq!(
-            state.handle(DaemonRequest::ConfigSave(config)),
+            state.handle(DaemonRequest::ConfigSave(expected)),
             DaemonResponse::Ok
         );
         assert_eq!(state.config.portals.len(), 1);
+        assert_ne!(state.config.portals[0].portal, "vpn.example.com");
+        assert_eq!(state.config.portals[0].portal, "vpn2.example.com");
+        // The old index 1 must be unknown, and index 0 must now resolve to
+        // the stored portal via the keyring stub rather than any stale index.
         assert!(matches!(
             state.handle(DaemonRequest::Connect { portal_index: 1 }),
             DaemonResponse::Error(_)
         ));
         assert!(matches!(
             state.handle(DaemonRequest::Connect { portal_index: 0 }),
-            DaemonResponse::Error(_)
+            DaemonResponse::Ok
         ));
     }
 }
