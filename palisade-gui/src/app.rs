@@ -6,7 +6,9 @@ use palisade_core::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::daemon_client::{DaemonClient, DaemonRequest, DaemonResponse};
+use crate::daemon_client::{
+    DaemonClient, DaemonPoller, DaemonPrompt, DaemonRequest, DaemonResponse, PollResult,
+};
 
 const MAX_LOG_LINES: usize = 500;
 const SHOW_LOG_LINES: usize = 60;
@@ -93,8 +95,10 @@ pub struct GpConnect {
     config: AppConfig,
     /// Direct session; `None` in daemon-client mode (the daemon owns it).
     session: Option<Session>,
-    /// Client of the long-lived daemon; `None` in Direct mode.
-    daemon: Option<DaemonClient>,
+    /// Background IPC reader; frames only drain already-completed results.
+    daemon_poller: Option<DaemonPoller>,
+    /// Keeps the socket-owning client alive while the poller runs.
+    _daemon: Option<DaemonClient>,
     mode: RunMode,
     state: ConnState,
     /// Direct event channel; unused in daemon mode.
@@ -116,6 +120,9 @@ pub struct GpConnect {
     hidden_to_tray: bool,
     /// Set by the Quit tray action: close for real even with close-to-tray on.
     quitting: bool,
+    /// Set when the window is closed to the tray in daemon mode; the next
+    /// frame asks eframe to close the viewport through the normal teardown.
+    deferred_close: bool,
     /// Active bottom tab (replaces the collapsing sections). None means all
     /// tabs are closed and only the status box is visible.
     tab: Option<Tab>,
@@ -190,7 +197,8 @@ impl GpConnect {
         Self {
             config,
             session: Some(session),
-            daemon: None,
+            daemon_poller: None,
+            _daemon: None,
             mode: RunMode::Direct,
             state: ConnState::Disconnected,
             events: Some(events),
@@ -204,19 +212,23 @@ impl GpConnect {
             tray: crate::tray::TrayHandle::start(),
             hidden_to_tray: false,
             quitting: false,
+            deferred_close: false,
             tab: None,
             startup_connect_done: false,
         }
     }
 
     /// Build a client-mode app without spawning a Session: the daemon owns it.
-    pub fn from_daemon(daemon: DaemonClient, config: AppConfig) -> Self {
+    pub fn from_daemon(mut daemon: DaemonClient, config: AppConfig) -> Self {
         let selected = config.last_portal.filter(|&i| i < config.portals.len());
         let password_prompt = password_prompt_from_env(&config);
+        let poller = daemon.start_polling();
+        poller.request(DaemonRequest::GetState).ok();
         Self {
             config,
             session: None,
-            daemon: Some(daemon),
+            daemon_poller: Some(poller),
+            _daemon: Some(daemon),
             mode: RunMode::DaemonClient,
             state: ConnState::Disconnected,
             events: None,
@@ -230,46 +242,53 @@ impl GpConnect {
             tray: None,
             hidden_to_tray: false,
             quitting: false,
+            deferred_close: false,
             tab: None,
             startup_connect_done: false,
         }
     }
 
-    /// Send a request to the daemon. Each request is answered directly and any
-    /// relayed events follow; leading events are tolerated for compatibility.
-    /// Apply them all and return the reply.
-    fn daemon_request(&mut self, request: DaemonRequest) -> Result<DaemonResponse, String> {
-        let Some(daemon) = self.daemon.as_mut() else {
-            return Err("not connected to the daemon".into());
-        };
-        let mut reply = daemon.request(&request)?;
-        let mut events = Vec::new();
-        while let DaemonResponse::Event(event) = reply {
-            events.push(event);
-            reply = daemon.read_response()?;
-        }
-        for event in events {
-            self.apply_event(event);
-        }
-        match &reply {
-            DaemonResponse::State(state) => self.state = state.clone(),
-            DaemonResponse::PromptPassword {
-                portal_index,
-                remember,
-            } => {
-                self.password_prompt = Some((*portal_index, String::new(), *remember));
-                self.status_message =
-                    Some("Daemon mode requires saving the password in the OS keyring".into());
+    /// Queue a daemon request without waiting for its response on this frame.
+    fn daemon_request(&mut self, request: DaemonRequest) {
+        if let Some(poller) = &self.daemon_poller {
+            if let Err(e) = poller.request(request) {
+                self.status_message = Some(e);
             }
-            _ => {}
         }
-        Ok(reply)
     }
 
-    fn daemon_error(&mut self, reply: &DaemonResponse) {
-        if let DaemonResponse::Error(e) = reply {
-            self.status_message = Some(e.clone());
+    /// Apply a completed background poll. No socket I/O happens here.
+    fn apply_poll_result(&mut self, result: PollResult) {
+        match result {
+            PollResult::Reply(reply) => match &reply {
+                DaemonResponse::State(state) => self.state = state.clone(),
+                DaemonResponse::PromptPassword {
+                    portal_index,
+                    remember,
+                } => self.apply_password_prompt(*portal_index, *remember),
+                DaemonResponse::Prompt(DaemonPrompt::Password {
+                    portal_index,
+                    remember,
+                }) => self.apply_password_prompt(*portal_index, *remember),
+                DaemonResponse::Prompt(DaemonPrompt::Otp { message }) => {
+                    if self.challenge_prompt.is_none() {
+                        self.challenge_prompt = Some((message.clone(), String::new()));
+                    }
+                }
+                DaemonResponse::Event(event) => self.apply_event(event.clone()),
+                DaemonResponse::Error(error) => self.status_message = Some(error.clone()),
+                DaemonResponse::Config(config) => self.config = config.clone(),
+                DaemonResponse::Ok => {}
+            },
         }
+    }
+
+    fn apply_password_prompt(&mut self, portal_index: usize, remember: bool) {
+        if self.password_prompt.is_none() {
+            self.password_prompt = Some((portal_index, String::new(), remember));
+        }
+        self.status_message =
+            Some("Daemon mode requires saving the password in the OS keyring".into());
     }
 
     fn disconnect(&mut self) {
@@ -280,7 +299,7 @@ impl GpConnect {
                 }
             }
             RunMode::DaemonClient => {
-                let _ = self.daemon_request(DaemonRequest::Disconnect);
+                self.daemon_request(DaemonRequest::Disconnect);
             }
         }
     }
@@ -288,7 +307,8 @@ impl GpConnect {
     fn save_config(&mut self) {
         if self.mode == RunMode::DaemonClient {
             let config = self.config.clone();
-            let _ = self.daemon_request(DaemonRequest::ConfigSave(config));
+            self.daemon_request(DaemonRequest::ConfigSave(config));
+            self.status_message = None;
             return;
         }
         if let Err(e) = self.config.save() {
@@ -304,6 +324,11 @@ impl GpConnect {
     /// Cancel is sent before the viewport processes Close, so the app keeps
     /// running (and the VPN stays up) while the dock icon disappears.
     fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.deferred_close {
+            self.deferred_close = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if self.quitting {
             return;
         }
@@ -320,8 +345,8 @@ impl GpConnect {
             // The daemon owns Session, the tray and the root helper. A fresh
             // GUI process can be spawned from the tray activation later.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.deferred_close = true;
             tracing::info!("closing GUI window; the daemon keeps the session alive");
-            std::process::exit(0);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         // X11 honours Visible(false); Wayland treats it as a no-op, so the
@@ -450,10 +475,13 @@ impl GpConnect {
     /// challenges that arrive after the window opened.
     fn drain_events(&mut self) {
         if self.mode == RunMode::DaemonClient {
-            let reply = self.daemon_request(DaemonRequest::GetState);
-            if let Ok(reply) = reply {
-                self.daemon_error(&reply);
+            let results: Vec<_> =
+                std::iter::from_fn(|| self.daemon_poller.as_ref().and_then(DaemonPoller::try_recv))
+                    .collect();
+            for result in results {
+                self.apply_poll_result(result);
             }
+            self.daemon_request(DaemonRequest::GetState);
             return;
         }
         let events: Vec<ConnEvent> = self
@@ -480,10 +508,7 @@ impl GpConnect {
                 // stores it first (see password_window).
                 if get_password(&portal.portal, &portal.username).is_some() {
                     self.status_message = None;
-                    let reply = self.daemon_request(DaemonRequest::Connect { portal_index: idx });
-                    if let Ok(reply) = reply {
-                        self.daemon_error(&reply);
-                    }
+                    self.daemon_request(DaemonRequest::Connect { portal_index: idx });
                 } else {
                     self.password_prompt = Some((idx, String::new(), true));
                     self.status_message =
@@ -506,10 +531,7 @@ impl GpConnect {
 
         if self.mode == RunMode::DaemonClient {
             self.status_message = Some("Waiting for browser authentication…".into());
-            let reply = self.daemon_request(DaemonRequest::Connect { portal_index: idx });
-            if let Ok(reply) = reply {
-                self.daemon_error(&reply);
-            }
+            self.daemon_request(DaemonRequest::Connect { portal_index: idx });
             return;
         }
         self.status_message = Some("Waiting for browser authentication…".into());
@@ -933,11 +955,7 @@ impl GpConnect {
                             self.status_message = Some(format!("Cannot store password: {e}"));
                             return;
                         }
-                        let reply =
-                            self.daemon_request(DaemonRequest::Connect { portal_index: idx });
-                        if let Ok(reply) = reply {
-                            self.daemon_error(&reply);
-                        }
+                        self.daemon_request(DaemonRequest::Connect { portal_index: idx });
                         return;
                     }
                     if remember {
@@ -984,10 +1002,7 @@ impl GpConnect {
         if submit {
             if let Some((_, code)) = self.challenge_prompt.take() {
                 if self.mode == RunMode::DaemonClient {
-                    let reply = self.daemon_request(DaemonRequest::Respond(code));
-                    if let Ok(reply) = reply {
-                        self.daemon_error(&reply);
-                    }
+                    self.daemon_request(DaemonRequest::Respond(code));
                 } else if let Some(session) = &self.session {
                     let _ = session.respond(&code);
                 }
@@ -1096,6 +1111,42 @@ impl GpConnect {
 mod tests {
     use super::strip_ansi;
     use super::{choose_mode, RunMode};
+
+    #[test]
+    fn replayed_daemon_password_prompt_reopens_the_password_window() {
+        use super::{GpConnect, RunMode};
+        use crate::daemon_client::{DaemonPrompt, DaemonResponse, PollResult};
+        use palisade_core::Session;
+        use palisade_core::{AppConfig, AuthMode, ConnState, PortalConfig};
+
+        let mut config = AppConfig::default();
+        config.portals.push(PortalConfig {
+            name: "Work".into(),
+            portal: "vpn.example.com".into(),
+            username: "alice".into(),
+            auth: AuthMode::Password,
+            backend: palisade_core::Backend::Gpclient,
+            reuse_credentials: true,
+        });
+        // No real IPC: only the state-application path is exercised.
+        let mut app = GpConnect::new(
+            config,
+            Session::spawn(tokio::sync::mpsc::unbounded_channel().0).unwrap(),
+            tokio::sync::mpsc::unbounded_channel().1,
+        );
+        app.mode = RunMode::DaemonClient;
+        assert!(app.password_prompt.is_none());
+
+        app.apply_poll_result(PollResult::Reply(DaemonResponse::Prompt(
+            DaemonPrompt::Password {
+                portal_index: 0,
+                remember: true,
+            },
+        )));
+
+        assert_eq!(app.password_prompt, Some((0, String::new(), true)));
+        assert_eq!(app.state, ConnState::Disconnected);
+    }
 
     #[test]
     fn choose_mode_direct_without_flag() {

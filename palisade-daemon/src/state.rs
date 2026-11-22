@@ -6,6 +6,8 @@
 
 use std::io;
 
+use serde::{Deserialize, Serialize};
+
 use palisade_core::{AppConfig, AuthMode, ConnEvent, Session};
 #[cfg(test)]
 use tokio::sync::mpsc::UnboundedSender;
@@ -14,7 +16,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use crate::ipc::{DaemonRequest, DaemonResponse};
 
 /// A prompt owned by the daemon, replayed to any GUI that connects.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub enum PendingPrompt {
     /// Password auth has no keyring entry. The GUI must store it and retry;
     /// the password itself is never sent over IPC.
@@ -35,9 +37,14 @@ pub struct DaemonState {
     keyring_password: fn(&str, &str) -> Option<String>,
     /// Injectable in tests; production uses `AppConfig::save`.
     save_config: fn(&AppConfig) -> io::Result<()>,
+    /// Kept alive for the daemon lifetime so the helper watches this process.
+    _helper: Option<HelperGuard>,
 }
 
-fn no_op_start_helper() {}
+#[cfg(test)]
+pub(crate) fn no_helper() -> Option<HelperGuard> {
+    Some(HelperGuard)
+}
 
 fn default_keyring_password(portal: &str, username: &str) -> Option<String> {
     palisade_core::get_password(portal, username)
@@ -48,6 +55,17 @@ fn default_save_config(config: &AppConfig) -> io::Result<()> {
 }
 
 impl DaemonState {
+    #[cfg(unix)]
+    pub fn new(config: AppConfig) -> io::Result<Self> {
+        Self::new_with(
+            config,
+            start_helper_with_daemon_pid,
+            default_keyring_password,
+            default_save_config,
+        )
+    }
+
+    #[cfg(not(unix))]
     pub fn new(config: AppConfig) -> io::Result<Self> {
         Self::new_with(
             config,
@@ -59,11 +77,13 @@ impl DaemonState {
 
     fn new_with(
         config: AppConfig,
-        start_helper: fn(),
+        start_helper: fn() -> Option<HelperGuard>,
         keyring_password: fn(&str, &str) -> Option<String>,
         save_config: fn(&AppConfig) -> io::Result<()>,
     ) -> io::Result<Self> {
-        start_helper();
+        let helper = start_helper().ok_or_else(|| {
+            io::Error::other("privileged helper is unavailable; refusing daemon mode")
+        })?;
         let (event_tx, events) = mpsc::unbounded_channel();
         let session = Session::spawn(event_tx.clone())?;
         Ok(Self {
@@ -75,7 +95,18 @@ impl DaemonState {
             test_event_tx: event_tx,
             keyring_password,
             save_config,
+            _helper: Some(helper),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_tests(config: AppConfig) -> io::Result<DaemonState> {
+        Self::new_with(
+            config,
+            no_helper,
+            default_keyring_password,
+            default_save_config,
+        )
     }
 
     /// Handle one IPC request. Errors become responses, never panics.
@@ -106,7 +137,13 @@ impl DaemonState {
                 self.pending_prompt = None;
                 DaemonResponse::Ok
             }
-            DaemonRequest::GetState => DaemonResponse::State(self.session.state()),
+            DaemonRequest::GetState => {
+                if let Some(prompt) = &self.pending_prompt {
+                    DaemonResponse::Prompt(prompt.clone())
+                } else {
+                    DaemonResponse::State(self.session.state())
+                }
+            }
         }
     }
 
@@ -235,7 +272,12 @@ mod tests {
         }
     }
 
-    fn no_helper() {}
+    fn no_helper() -> Option<HelperGuard> {
+        Some(HelperGuard)
+    }
+    fn failed_helper() -> Option<HelperGuard> {
+        None
+    }
     fn no_password(_: &str, _: &str) -> Option<String> {
         None
     }
@@ -273,6 +315,59 @@ mod tests {
     }
 
     #[test]
+    fn helper_startup_failure_prevents_daemon_state_creation() {
+        let result = DaemonState::new_with(sample_config(), failed_helper, no_password, no_save);
+        assert!(
+            result.is_err(),
+            "daemon mode must not advertise without helper"
+        );
+    }
+
+    #[test]
+    fn helper_is_started_before_daemon_state_is_published() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        fn recording_helper() -> Option<HelperGuard> {
+            STARTED.store(true, Ordering::SeqCst);
+            Some(HelperGuard)
+        }
+        STARTED.store(false, Ordering::SeqCst);
+        let state =
+            DaemonState::new_with(sample_config(), recording_helper, no_password, no_save).unwrap();
+        assert!(STARTED.load(Ordering::SeqCst));
+        assert!(state._helper.is_some());
+    }
+
+    #[test]
+    fn get_state_replays_pending_password_prompt() {
+        let mut state = state(no_password);
+        assert!(matches!(
+            state.handle(DaemonRequest::Connect { portal_index: 0 }),
+            DaemonResponse::PromptPassword { .. }
+        ));
+        assert_eq!(
+            state.handle(DaemonRequest::GetState),
+            DaemonResponse::Prompt(PendingPrompt::Password {
+                portal_index: 0,
+                remember: true
+            })
+        );
+    }
+
+    #[test]
+    fn get_state_replays_pending_otp_prompt() {
+        let mut state = state(no_password);
+        state.challenge_event("Enter OTP".into());
+        let _ = state.drain_events(8);
+        assert_eq!(
+            state.handle(DaemonRequest::GetState),
+            DaemonResponse::Prompt(PendingPrompt::Otp {
+                message: "Enter OTP".into()
+            })
+        );
+    }
+
+    #[test]
     fn connect_rejects_unknown_portal_index() {
         let mut state = state(no_password);
         let response = state.handle(DaemonRequest::Connect { portal_index: 99 });
@@ -297,7 +392,7 @@ mod tests {
                 remember: true
             }
         );
-        assert!(!crate::ipc::encode_response(&response)
+        assert!(!crate::ipc::encode_response(1, &response)
             .unwrap()
             .contains("hunter2"));
         assert_eq!(

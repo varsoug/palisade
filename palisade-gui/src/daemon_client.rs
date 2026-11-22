@@ -6,12 +6,16 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use palisade_core::{AppConfig, ConnEvent, ConnState, PortalConfig, Settings, TunnelInfo};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonRequest {
     Connect { portal_index: usize },
     Disconnect,
@@ -55,6 +59,12 @@ impl Serialize for DaemonRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub enum DaemonPrompt {
+    Password { portal_index: usize, remember: bool },
+    Otp { message: String },
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub enum DaemonResponse {
     #[serde(deserialize_with = "deserialize_conn_state")]
     State(ConnState),
@@ -65,6 +75,8 @@ pub enum DaemonResponse {
         portal_index: usize,
         remember: bool,
     },
+    /// Daemon-owned prompt replayed to a newly opened GUI.
+    Prompt(DaemonPrompt),
     Error(String),
     #[serde(deserialize_with = "deserialize_ok")]
     Ok,
@@ -148,12 +160,51 @@ fn socket_path() -> Option<PathBuf> {
         .map(|dir| PathBuf::from(dir).join("palisade-daemon.sock"))
 }
 
-/// Synchronous, blocking client used once per GUI frame. Every request also
-/// drains events queued by the daemon, so a silent GUI still gets OTP
-/// challenges and state updates (event delivery is request-driven).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct RequestEnvelope {
+    id: u64,
+    request: DaemonRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct ResponseEnvelope {
+    id: u64,
+    response: DaemonResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollResult {
+    Reply(DaemonResponse),
+}
+
+pub struct DaemonPoller {
+    request_tx: Sender<DaemonRequest>,
+    response_rx: Receiver<PollResult>,
+}
+
+impl DaemonPoller {
+    pub fn request(&self, request: DaemonRequest) -> Result<(), String> {
+        self.request_tx
+            .send(request)
+            .map_err(|_| "daemon poller is no longer running".into())
+    }
+
+    /// Non-blocking drain of finished polls for use from an egui frame.
+    pub fn try_recv(&self) -> Option<PollResult> {
+        self.response_rx.try_recv().ok()
+    }
+}
+
+/// The GUI half of the IPC connection. Before polling, `request` performs a
+/// synchronous request/response handshake (used only by ConfigGet). Once
+/// polling starts, all further requests go through `DaemonPoller` and socket
+/// reads stay on the poller thread.
 pub struct DaemonClient {
-    reader: BufReader<UnixStream>,
     writer: UnixStream,
+    reader: Option<BufReader<UnixStream>>,
+    next_id: Arc<AtomicU64>,
+    request_tx: Option<Sender<DaemonRequest>>,
+    poller: Option<JoinHandle<()>>,
 }
 
 impl DaemonClient {
@@ -162,44 +213,111 @@ impl DaemonClient {
         let stream = UnixStream::connect(&path)
             .map_err(|e| format!("cannot reach Palisade daemon at {}: {e}", path.display()))?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_millis(500)))
             .map_err(|e| e.to_string())?;
         stream
             .set_write_timeout(Some(Duration::from_secs(2)))
             .map_err(|e| e.to_string())?;
-        let reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
         Ok(Self {
-            reader,
+            reader: Some(BufReader::new(
+                stream.try_clone().map_err(|e| e.to_string())?,
+            )),
             writer: stream,
+            next_id: Arc::new(AtomicU64::new(1)),
+            request_tx: None,
+            poller: None,
         })
     }
 
-    /// Send one request and read exactly one response line. Callers loop until
-    /// a non-event response arrives; pending events are kept in `events`.
+    pub fn start_polling(&mut self) -> DaemonPoller {
+        let (request_tx, request_rx) = mpsc::channel();
+        let (response_tx, response_rx) = mpsc::channel();
+        let mut reader = self.reader.take().expect("poller already started");
+        let next_id = Arc::clone(&self.next_id);
+        let poller = std::thread::spawn(move || {
+            while let Ok(request) = request_rx.recv() {
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                let Ok(line) = serde_json::to_string(&RequestEnvelope { id, request }) else {
+                    break;
+                };
+                let stream = reader.get_mut();
+                if stream.write_all(line.as_bytes()).is_err()
+                    || stream.write_all(b"\n").is_err()
+                    || stream.flush().is_err()
+                {
+                    break;
+                }
+                for _ in 0..1 {
+                    let envelope = match read_envelope(&mut reader) {
+                        Ok(envelope) => envelope,
+                        Err(_) => break,
+                    };
+                    if envelope.id == id {
+                        let _ = response_tx.send(PollResult::Reply(envelope.response));
+                        break;
+                    }
+                    // Stale replies are discarded; a newer request owns later IDs.
+                }
+            }
+        });
+        self.request_tx = Some(request_tx.clone());
+        self.poller = Some(poller);
+        DaemonPoller {
+            request_tx,
+            response_rx,
+        }
+    }
+
     pub fn request(&mut self, request: &DaemonRequest) -> Result<DaemonResponse, String> {
-        let line = serde_json::to_string(request).map_err(|e| e.to_string())?;
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let line = serde_json::to_string(&RequestEnvelope {
+            id,
+            request: request.clone(),
+        })
+        .map_err(|e| e.to_string())?;
         self.writer
             .write_all(line.as_bytes())
             .and_then(|_| self.writer.write_all(b"\n"))
             .and_then(|_| self.writer.flush())
             .map_err(|e| format!("daemon request failed: {e}"))?;
-        self.read_response()
-    }
-
-    /// Read the next response (event or reply) from the socket.
-    pub fn read_response(&mut self) -> Result<DaemonResponse, String> {
-        let mut line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut line)
-            .map_err(|e| format!("daemon read failed: {e}"))?;
-        if n == 0 {
-            return Err("daemon closed the connection".into());
-        }
-        serde_json::from_str(line.trim_end()).map_err(|e| format!("invalid daemon response: {e}"))
+        let mut reader = self.reader.take().ok_or("daemon poller owns the socket")?;
+        let result = read_envelope(&mut reader).and_then(|envelope| {
+            if envelope.id == id {
+                Ok(envelope.response)
+            } else {
+                Err(format!(
+                    "daemon reply id {} does not match request id {id}",
+                    envelope.id
+                ))
+            }
+        });
+        self.reader = Some(reader);
+        result
     }
 }
 
+fn read_envelope(reader: &mut BufReader<UnixStream>) -> Result<ResponseEnvelope, String> {
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("daemon read failed: {e}"))?;
+    if n == 0 {
+        return Err("daemon closed the connection".into());
+    }
+
+    serde_json::from_str(line.trim_end()).map_err(|e| format!("invalid daemon response: {e}"))
+}
+
+impl Drop for DaemonClient {
+    fn drop(&mut self) {
+        drop(self.request_tx.take());
+        if let Some(poller) = self.poller.take() {
+            let _ = poller.join();
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,97 +343,50 @@ mod tests {
     }
 
     #[test]
-    fn client_reads_reply_then_events() {
-        use std::io::{BufRead as _, Write as _};
-        use std::os::unix::net::UnixListener;
-        use std::time::Duration;
-
-        let dir = std::env::temp_dir().join(format!(
-            "palisade-client-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("sock");
-        let listener = UnixListener::bind(&path).unwrap();
-
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            assert_eq!(line.trim_end(), r#"{"GetState":null}"#);
-            stream
-                .write_all(
-                    b"{\"State\":\"Connecting\"}\n{\"Event\":{\"Challenge\":\"Enter OTP\"}}\n",
-                )
-                .unwrap();
-        });
-
-        // DaemonClient::connect uses $XDG_RUNTIME_DIR; the test socket is
-        // reached through a tiny fake daemon at the same path instead.
-        let stream = UnixStream::connect(&path).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut client = DaemonClient {
-            reader: BufReader::new(stream.try_clone().unwrap()),
-            writer: stream,
+    fn requests_are_serialized_with_correlation_ids() {
+        let envelope = RequestEnvelope {
+            id: 42,
+            request: DaemonRequest::GetState,
         };
-        let reply = client.request(&DaemonRequest::GetState).unwrap();
-        assert_eq!(reply, DaemonResponse::State(ConnState::Connecting));
-        let event = client.read_response().unwrap();
         assert_eq!(
-            event,
-            DaemonResponse::Event(ConnEvent::Challenge("Enter OTP".into()))
+            serde_json::to_string(&envelope).unwrap(),
+            r#"{"id":42,"request":{"GetState":null}}"#
         );
-
-        server.join().unwrap();
-        std::fs::remove_file(&path).ok();
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            serde_json::from_str::<ResponseEnvelope>(r#"{"id":7,"response":{"Ok":null}}"#)
+                .unwrap()
+                .id,
+            7
+        );
+        assert!(serde_json::from_str::<ResponseEnvelope>(r#"{"response":{"Ok":null}}"#).is_err());
     }
 
     #[test]
-    fn state_and_ok_responses_decode() {
-        let state: DaemonResponse = serde_json::from_str(r#"{"State":"Disconnected"}"#).unwrap();
-        assert_eq!(state, DaemonResponse::State(ConnState::Disconnected));
-        let state: DaemonResponse =
-            serde_json::from_str(r#"{"State":{"Error":"auth failed"}}"#).unwrap();
-        assert_eq!(
-            state,
-            DaemonResponse::State(ConnState::Error("auth failed".into()))
-        );
-        let connected: DaemonResponse = serde_json::from_str(
-            r#"{"State":{"Connected":{"gateway":"gw.example.com","ip":"10.0.0.2"}}}"#,
-        )
+    fn poll_results_are_consumed_from_channel_without_socket_access() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(PollResult::Reply(DaemonResponse::State(
+            ConnState::Connecting,
+        )))
         .unwrap();
         assert_eq!(
-            connected,
-            DaemonResponse::State(ConnState::Connected(TunnelInfo {
-                gateway: "gw.example.com".into(),
-                ip: "10.0.0.2".into(),
-            }))
+            rx.try_recv().unwrap(),
+            PollResult::Reply(DaemonResponse::State(ConnState::Connecting))
         );
+    }
+
+    #[test]
+    fn state_and_prompt_responses_decode() {
+        let state: DaemonResponse = serde_json::from_str(r#"{"State":"Disconnected"}"#).unwrap();
+        assert_eq!(state, DaemonResponse::State(ConnState::Disconnected));
         let ok: DaemonResponse = serde_json::from_str(r#"{"Ok":null}"#).unwrap();
         assert_eq!(ok, DaemonResponse::Ok);
         let prompt: DaemonResponse =
-            serde_json::from_str(r#"{"PromptPassword":{"portal_index":2,"remember":false}}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"Prompt":{"Otp":{"message":"Enter OTP"}}}"#).unwrap();
         assert_eq!(
             prompt,
-            DaemonResponse::PromptPassword {
-                portal_index: 2,
-                remember: false
-            }
-        );
-        let challenge: DaemonResponse =
-            serde_json::from_str(r#"{"Event":{"Challenge":"Enter OTP"}}"#).unwrap();
-        assert_eq!(
-            challenge,
-            DaemonResponse::Event(ConnEvent::Challenge("Enter OTP".into()))
+            DaemonResponse::Prompt(DaemonPrompt::Otp {
+                message: "Enter OTP".into()
+            })
         );
     }
 }

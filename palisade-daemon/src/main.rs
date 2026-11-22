@@ -101,14 +101,9 @@ fn run() -> Result<(), String> {
         None
     };
 
-    // Owned for the daemon's lifetime: the root helper watches the daemon PID,
-    // not a transient GUI's, and disconnects only when the daemon exits.
-    #[cfg(unix)]
-    let _helper = state::start_helper_with_daemon_pid();
-
     #[cfg(unix)]
     {
-        let shared = Arc::new(match DaemonState::new(palisade_core::AppConfig::load()) {
+        let shared = Arc::new(match DaemonState::new(config.clone()) {
             Ok(state) => Mutex::new(state),
             Err(e) => return Err(format!("initialise daemon state: {e}")),
         });
@@ -308,19 +303,19 @@ fn handle_client(
         if n == 0 {
             return Ok(());
         }
-        let response = {
+        let (id, response) = {
             let mut state = match shared.lock() {
                 Ok(state) => state,
                 Err(poisoned) => poisoned.into_inner(),
             };
             match decode_request(line.trim_end()) {
-                Ok(request) => state.handle(request),
-                Err(e) => DaemonResponse::Error(format!("invalid request: {e}")),
+                Ok(envelope) => (envelope.id, state.handle(envelope.request)),
+                Err(e) => (0, DaemonResponse::Error(format!("invalid request: {e}"))),
             }
         };
         // Nothing above holds the daemon-wide mutex while writing to the
         // socket: a slow client must never block the other clients.
-        write_response(&mut writer, response)?;
+        write_response(&mut writer, id, response)?;
         relay_events(&events, &mut cursor, &mut writer)?;
     }
 }
@@ -339,7 +334,7 @@ fn relay_events(
         log.since(cursor)
     };
     for event in pending {
-        write_response(writer, event)?;
+        write_response(writer, 0, event)?;
     }
     Ok(())
 }
@@ -347,12 +342,13 @@ fn relay_events(
 #[cfg(unix)]
 fn write_response(
     writer: &mut std::os::unix::net::UnixStream,
+    id: u64,
     response: DaemonResponse,
 ) -> Result<(), String> {
     writeln!(
         writer,
         "{}",
-        encode_response(&response).map_err(|e| e.to_string())?
+        encode_response(id, &response).map_err(|e| e.to_string())?
     )
     .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())
@@ -385,7 +381,7 @@ mod tests {
         let path_for_server = path.clone();
         let server = std::thread::spawn(move || {
             let state = Arc::new(Mutex::new(
-                DaemonState::new(palisade_core::AppConfig::default()).unwrap(),
+                DaemonState::new_for_tests(palisade_core::AppConfig::default()).unwrap(),
             ));
             let runtime = runtime::Builder::new_current_thread()
                 .enable_all()
@@ -410,7 +406,9 @@ mod tests {
         active
             .set_read_timeout(Some(Duration::from_millis(1500)))
             .unwrap();
-        active.write_all(b"{\"GetState\":null}\n").unwrap();
+        active
+            .write_all(b"{\"id\":1,\"request\":{\"GetState\":null}}\n")
+            .unwrap();
         active.flush().unwrap();
         active.shutdown(std::net::Shutdown::Write).unwrap();
         let mut reply = String::new();
@@ -421,9 +419,10 @@ mod tests {
         );
         assert_eq!(
             reply.trim_end(),
-            encode_response(&DaemonResponse::State(
-                palisade_core::ConnState::Disconnected
-            ))
+            encode_response(
+                1,
+                &DaemonResponse::State(palisade_core::ConnState::Disconnected)
+            )
             .unwrap()
         );
 
@@ -447,7 +446,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
 
         let state = Arc::new(Mutex::new(
-            DaemonState::new(palisade_core::AppConfig::default()).unwrap(),
+            DaemonState::new_for_tests(palisade_core::AppConfig::default()).unwrap(),
         ));
         let events = Arc::new(Mutex::new(EventLog::new()));
         events.lock().unwrap().publish(vec![DaemonResponse::Event(
@@ -472,7 +471,9 @@ mod tests {
             handle_client(server, &server_state, server_events).ok();
         });
 
-        client_std.write_all(br#"{"ConfigGet":null}"#).unwrap();
+        client_std
+            .write_all(br#"{"id":1,"request":{"ConfigGet":null}}"#)
+            .unwrap();
         client_std.shutdown(std::net::Shutdown::Write).unwrap();
         client_std
             .set_read_timeout(Some(Duration::from_millis(1500)))
@@ -483,7 +484,11 @@ mod tests {
 
         assert_eq!(
             reply.trim_end(),
-            encode_response(&DaemonResponse::Config(palisade_core::AppConfig::default())).unwrap(),
+            encode_response(
+                1,
+                &DaemonResponse::Config(palisade_core::AppConfig::default())
+            )
+            .unwrap(),
             "the first response must answer the first request, not replay a backlog event"
         );
         assert!(
@@ -515,7 +520,7 @@ mod tests {
         let path = dir.join("sock");
 
         let state = Arc::new(Mutex::new(
-            DaemonState::new(palisade_core::AppConfig::default()).unwrap(),
+            DaemonState::new_for_tests(palisade_core::AppConfig::default()).unwrap(),
         ));
         let runtime = runtime::Builder::new_current_thread()
             .enable_all()
@@ -567,13 +572,16 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_millis(1500)))
             .unwrap();
-        client.write_all(b"{\"GetState\":null}\n").unwrap();
+        client
+            .write_all(b"{\"id\":1,\"request\":{\"GetState\":null}}\n")
+            .unwrap();
         client.flush().unwrap();
-        // The GetState reply comes first; the backlogged challenge follows as
-        // a normal event response on the next line.
-        let challenge = encode_response(&DaemonResponse::Event(
-            palisade_core::ConnEvent::Challenge("Enter OTP".into()),
-        ))
+        // The GetState reply replays the daemon-owned OTP prompt first; the
+        // backlogged challenge follows as a separate event frame.
+        let challenge = encode_response(
+            0,
+            &DaemonResponse::Event(palisade_core::ConnEvent::Challenge("Enter OTP".into())),
+        )
         .unwrap();
         let mut reader = BufReader::new(client.try_clone().unwrap());
         let mut reply = String::new();
@@ -581,9 +589,12 @@ mod tests {
         assert!(n > 0, "reconnecting GUI must receive a reply");
         assert_eq!(
             reply.trim_end(),
-            encode_response(&DaemonResponse::State(
-                palisade_core::ConnState::Disconnected
-            ))
+            encode_response(
+                1,
+                &DaemonResponse::Prompt(state::PendingPrompt::Otp {
+                    message: "Enter OTP".into()
+                })
+            )
             .unwrap()
         );
         reply.clear();

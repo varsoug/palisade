@@ -51,10 +51,11 @@ The daemon is started automatically by the GUI on Wayland when the flag is
 enabled. It is unprivileged; in daemon mode it owns the privileged VPN helper,
 so closing a window cannot tear down the tunnel. It listens only on a
 user-private Unix socket (`palisade-daemon.sock`, mode `0600`) under
-`$XDG_RUNTIME_DIR` and verifies the connecting user. Passwords and one-time
-codes are never sent over that socket: a daemon-mode password must be saved in
-the OS keyring (the GUI says so if you try to decline), and the daemon reads it
-itself. The Nix package installs both `palisade` and `palisade-daemon`, with
+`$XDG_RUNTIME_DIR` and verifies the connecting user. Passwords are never sent
+over that socket: a daemon-mode password must be saved in the OS keyring (the
+GUI says so if you try to decline), and the daemon reads it itself. One-time
+verification codes do cross this IPC socket so the daemon can write them to the
+child PTY. The Nix package installs both `palisade` and `palisade-daemon`, with
 `palisade-daemon` alongside the GUI in `$out/bin`.
 
 To quit for good, use **Quit** in the tray menu: it disconnects the VPN and

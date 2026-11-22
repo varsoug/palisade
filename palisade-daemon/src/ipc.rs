@@ -3,6 +3,7 @@
 //! No passwords are carried here: the GUI stores credentials in the OS
 //! keyring and the daemon reads them from there when connecting.
 
+use crate::state::PendingPrompt;
 use palisade_core::{AppConfig, ConnEvent, ConnState, TunnelInfo};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
@@ -96,7 +97,7 @@ where
     Ok(state)
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub enum DaemonRequest {
     Connect {
@@ -125,18 +126,32 @@ pub enum DaemonResponse {
     },
     Error(String),
     Ok,
+    /// A prompt owned by the daemon, replayed to every newly opened GUI.
+    Prompt(PendingPrompt),
 }
 
-pub fn decode_request(line: &str) -> Result<DaemonRequest, serde_json::Error> {
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RequestEnvelope {
+    pub id: u64,
+    pub request: DaemonRequest,
+}
+
+pub fn decode_request(line: &str) -> Result<RequestEnvelope, serde_json::Error> {
     serde_json::from_str(line)
 }
 
-pub fn encode_response(resp: &DaemonResponse) -> Result<String, serde_json::Error> {
+pub fn encode_response(id: u64, resp: &DaemonResponse) -> Result<String, serde_json::Error> {
+    let encode = |value: String| -> Result<String, serde_json::Error> {
+        serde_json::to_string(
+            &serde_json::json!({ "id": id, "response": serde_json::from_str::<serde_json::Value>(&value)? }),
+        )
+    };
     match resp {
-        // serde emits a bare `"Ok"` for an externally tagged unit variant;
-        // the wire protocol uses the explicit `{"Ok":null}` shape.
-        DaemonResponse::Ok => Ok("{\"Ok\":null}".to_string()),
-        other => serde_json::to_string(other),
+        DaemonResponse::Ok => encode("{\"Ok\":null}".to_string()),
+        DaemonResponse::Prompt(PendingPrompt::Password { portal_index, remember }) => encode(format!("{{\"Prompt\":{{\"Password\":{{\"portal_index\":{portal_index},\"remember\":{remember}}}}}}}")),
+        DaemonResponse::Prompt(PendingPrompt::Otp { message }) => encode(format!("{{\"Prompt\":{{\"Otp\":{{\"message\":{}}}}}}}", serde_json::to_string(message)?)),
+        other => encode(serde_json::to_string(other)?),
     }
 }
 
@@ -205,17 +220,38 @@ mod tests {
     #[test]
     fn request_variants_round_trip() {
         let cases = [
-            DaemonRequest::Connect { portal_index: 3 },
-            DaemonRequest::Disconnect,
-            DaemonRequest::Respond("123456".into()),
-            DaemonRequest::ConfigGet,
-            DaemonRequest::ConfigSave(sample_config()),
-            DaemonRequest::GetState,
+            RequestEnvelope {
+                id: 7,
+                request: DaemonRequest::Connect { portal_index: 3 },
+            },
+            RequestEnvelope {
+                id: 8,
+                request: DaemonRequest::Disconnect,
+            },
+            RequestEnvelope {
+                id: 9,
+                request: DaemonRequest::Respond("123456".into()),
+            },
+            RequestEnvelope {
+                id: 10,
+                request: DaemonRequest::ConfigGet,
+            },
+            RequestEnvelope {
+                id: 11,
+                request: DaemonRequest::ConfigSave(sample_config()),
+            },
+            RequestEnvelope {
+                id: 12,
+                request: DaemonRequest::GetState,
+            },
         ];
-        for request in cases {
-            let line = serde_json::to_string(&request).unwrap();
-            let decoded = decode_request(&line).unwrap();
-            assert_eq!(decoded, request, "failed round-trip of {line}");
+        for envelope in cases {
+            let line = serde_json::to_string(&envelope).unwrap();
+            assert_eq!(
+                decode_request(&line).unwrap(),
+                envelope,
+                "failed round-trip of {line}"
+            );
         }
     }
 
@@ -239,8 +275,11 @@ mod tests {
             DaemonResponse::Ok,
         ];
         for response in cases {
-            let line = encode_response(&response).unwrap();
-            let decoded: DaemonResponse = serde_json::from_str(&line).unwrap();
+            let line = encode_response(1, &response).unwrap();
+            let decoded: DaemonResponse = serde_json::from_value(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["response"].clone(),
+            )
+            .unwrap();
             assert_eq!(decoded, response, "failed round-trip of {line}");
         }
     }
@@ -259,8 +298,11 @@ mod tests {
         ];
         for state in states {
             let response = DaemonResponse::State(state.clone());
-            let line = encode_response(&response).unwrap();
-            let decoded: DaemonResponse = serde_json::from_str(&line).unwrap();
+            let line = encode_response(1, &response).unwrap();
+            let decoded: DaemonResponse = serde_json::from_value(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["response"].clone(),
+            )
+            .unwrap();
             assert_eq!(decoded, response, "failed round-trip of {line}");
         }
     }
@@ -268,34 +310,37 @@ mod tests {
     #[test]
     fn unit_conn_state_has_exact_externally_tagged_wire_format() {
         assert_eq!(
-            encode_response(&DaemonResponse::State(ConnState::Disconnected)).unwrap(),
-            "{\"State\":\"Disconnected\"}"
+            encode_response(1, &DaemonResponse::State(ConnState::Disconnected)).unwrap(),
+            "{\"id\":1,\"response\":{\"State\":\"Disconnected\"}}"
         );
     }
 
     #[test]
     fn config_save_allows_omitted_default_fields() {
-        let line = r#"{"ConfigSave":{"portals":[]}}"#;
+        let line = r#"{"id":1,"request":{"ConfigSave":{"portals":[]}}}"#;
         assert_eq!(
             decode_request(line).unwrap(),
-            DaemonRequest::ConfigSave(AppConfig {
-                portals: vec![],
-                ..AppConfig::default()
-            })
+            RequestEnvelope {
+                id: 1,
+                request: DaemonRequest::ConfigSave(AppConfig {
+                    portals: vec![],
+                    ..AppConfig::default()
+                })
+            }
         );
     }
 
     #[test]
     fn ok_response_has_exact_wire_format() {
         assert_eq!(
-            encode_response(&DaemonResponse::Ok).unwrap(),
-            "{\"Ok\":null}"
+            encode_response(1, &DaemonResponse::Ok).unwrap(),
+            "{\"id\":1,\"response\":{\"Ok\":null}}"
         );
     }
 
     #[test]
     fn password_field_is_rejected() {
-        let line = r#"{"Connect":{"portal_index":0,"password":"hunter2"}}"#;
+        let line = r#"{"id":1,"request":{"Connect":{"portal_index":0,"password":"hunter2"}}}"#;
         let err = decode_request(line).unwrap_err();
         assert!(
             err.to_string().contains("unknown field `password`"),
@@ -305,7 +350,7 @@ mod tests {
 
     #[test]
     fn password_field_in_config_save_payload_is_rejected() {
-        let line = r#"{"ConfigSave":{"portals":[],"password":"hunter2"}}"#;
+        let line = r#"{"id":1,"request":{"ConfigSave":{"portals":[],"password":"hunter2"}}}"#;
         let err = decode_request(line).unwrap_err();
         assert!(
             err.to_string().contains("unknown field `password`"),
@@ -325,7 +370,7 @@ mod tests {
 
     #[test]
     fn unknown_top_level_field_is_rejected() {
-        let line = r#"{"Disconnect":null,"password":"hunter2"}"#;
+        let line = r#"{"id":1,"request":{"Disconnect":null},"password":"hunter2"}"#;
         assert!(decode_request(line).is_err());
     }
 
@@ -333,10 +378,15 @@ mod tests {
     fn respond_is_not_a_password_field() {
         // The OTP/code answer is allowed; a password named as such is not.
         assert_eq!(
-            decode_request(r#"{"Respond":"654321"}"#).unwrap(),
-            DaemonRequest::Respond("654321".into())
+            decode_request(r#"{"id":1,"request":{"Respond":"654321"}}"#).unwrap(),
+            RequestEnvelope {
+                id: 1,
+                request: DaemonRequest::Respond("654321".into())
+            }
         );
-        assert!(decode_request(r#"{"Respond":{"password":"hunter2"}}"#).is_err());
+        assert!(
+            decode_request(r#"{"id":1,"request":{"Respond":{"password":"hunter2"}}}"#).is_err()
+        );
     }
 
     #[test]
