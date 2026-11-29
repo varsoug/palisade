@@ -492,6 +492,8 @@ fn spawn_openconnect(
         cmd.arg("--non-inter");
     }
     let mut child = cmd.spawn()?;
+    // Leave stdin on the child: pump_output takes it and writes the password
+    // there, so the handle stays available for the whole session.
     let stdin = child.stdin.take();
     Ok((child, stdin))
 }
@@ -917,16 +919,18 @@ async fn pump_output(
 ) {
     use tokio::io::AsyncWriteExt;
 
-    // Password via --passwd-on-stdin, then keep stdin open.
+    // On Windows stdin is a pipe (not a PTY). The handle was taken in
+    // spawn_openconnect and stored in input_slot; take it back to write the
+    // password, then return it for any follow-up prompts.
     if portal.auth == crate::AuthMode::Password {
-        if let Some(mut input) = child.stdin.take() {
-            if let Some(pw) = &password {
-                let _ = input.write_all(pw.as_bytes()).await;
-                let _ = input.write_all(b"\n").await;
-                let _ = input.flush().await;
-            }
-            *input_slot.lock().unwrap() = Some(input);
+        let mut handle = input_slot.lock().unwrap().take();
+        if let (Some(input), Some(pw)) = (handle.as_mut(), password.as_deref()) {
+            let _ = input.write_all(pw.as_bytes()).await;
+            let _ = input.write_all(b"\n").await;
+            let _ = input.flush().await;
+            tracing::info!("password written to gpclient stdin");
         }
+        *input_slot.lock().unwrap() = handle;
     }
 
     let progress = Arc::new(Mutex::new(Progress {
