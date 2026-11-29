@@ -227,7 +227,7 @@ impl TrayHandle {
         unsafe {
             let tid = GetCurrentThreadId();
             let class_name = wide("PalisadeTrayClass");
-            RegisterClassW(&WndClassW {
+            let cls_result = RegisterClassW(&WndClassW {
                 style: 0,
                 lpfn_wnd_proc: wnd_proc as isize,
                 cb_cls_extra: 0,
@@ -239,6 +239,7 @@ impl TrayHandle {
                 lpsz_menu_name: ptr::null(),
                 lpsz_class_name: class_name.as_ptr(),
             });
+            tracing::info!("tray: RegisterClassW={cls_result}");
 
             let hwnd = CreateWindowExW(
                 0,
@@ -254,6 +255,7 @@ impl TrayHandle {
                 0,
                 ptr::null(),
             );
+            tracing::info!("tray: CreateWindowExW hwnd={hwnd}");
             if hwnd == 0 {
                 let _ = ready.send((0, 0));
                 return;
@@ -287,7 +289,8 @@ impl TrayHandle {
             for (i, c) in tip.iter().enumerate().take(127) {
                 nid.sz_tip[i] = *c;
             }
-            Shell_NotifyIconW(NIM_ADD, &mut nid);
+            let add = Shell_NotifyIconW(NIM_ADD, &mut nid);
+            tracing::info!("tray: Shell_NotifyIconW(NIM_ADD)={add} h_icon={icon}");
 
             let mut msg = Msg {
                 hwnd: 0, message: 0, w_param: 0, l_param: 0, time: 0,
