@@ -480,8 +480,15 @@ fn spawn_openconnect(
                 "password auth requires a password",
             ));
         }
-        cmd.arg("--passwd-on-stdin").arg("--non-inter");
-    } else {
+        match portal.backend {
+            crate::Backend::Openconnect => {
+                cmd.arg("--passwd-on-stdin").arg("--non-inter");
+            }
+            crate::Backend::Gpclient => {
+                cmd.arg("--passwd-on-stdin");
+            }
+        }
+    } else if portal.backend == crate::Backend::Openconnect {
         cmd.arg("--non-inter");
     }
     let mut child = cmd.spawn()?;
