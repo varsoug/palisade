@@ -120,6 +120,7 @@ extern "system" {
     fn DestroyMenu(menu: isize) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
     fn GetCurrentThreadId() -> u32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -146,6 +147,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: isize, l: isize) ->
         if event == 0x0200 {
             PostMessageW(hwnd, WM_USER_SHOW, 0, 0);
         } else if event == 0x0203 {
+            // Shell_NotifyIcon menus need the owner window in the foreground,
+            // otherwise Windows dismisses the popup immediately when the tray
+            // loses focus. The trailing WM_NULL lets the menu receive its
+            // close message before the next click.
+            SetForegroundWindow(hwnd);
             let mut pt = Point { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let menu = CreatePopupMenu();
@@ -157,6 +163,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: isize, l: isize) ->
             AppendMenuW(menu, MFT_STRING | MFS_ENABLED, ID_QUIT as usize, quit.as_ptr());
             let picked = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null());
             DestroyMenu(menu);
+            PostMessageW(hwnd, 0x0050, 0, 0); // WM_NULL
             match picked as u32 {
                 ID_SHOW => {
                     ctx.actions.lock().unwrap().push(TrayAction::ShowWindow);
