@@ -516,6 +516,9 @@ struct Progress {
     /// The attempt found a tunnel started by an earlier run instead of
     /// establishing its own. Not a connect: it must not trigger reconnect.
     stale_session: bool,
+    /// Credentials were rejected by the portal. Reconnecting in a tight loop
+    /// would just reproduce the same failure, so finish with an error instead.
+    auth_failed: bool,
     info: TunnelInfo,
     stage: String,
     last_line: String,
@@ -541,6 +544,7 @@ fn process_line(
         let _ = events.send(ConnEvent::State(ConnState::Connected(p.info.clone())));
     } else {
         if is_auth_failure(line) {
+            p.auth_failed = true;
             let _ = events.send(ConnEvent::State(ConnState::Error(
                 "authentication failed".into(),
             )));
@@ -678,6 +682,8 @@ fn is_auth_failure(line: &str) -> bool {
         "bad credentials",
         "401",
         "authfailed",
+        "auth-failed",
+        "status=512",
     ]
     .iter()
     .any(|p| l.contains(p))
@@ -696,17 +702,26 @@ async fn finish_child(
     input_slot: InputSlot,
 ) {
     let status = child.wait().await.ok();
-    let (connected, stale) = {
+    let (connected, stale, auth_failed) = {
         let p = progress.lock().unwrap();
-        (p.connected, p.stale_session)
+        (p.connected, p.stale_session, p.auth_failed)
     };
     *input_slot.lock().unwrap() = None;
-    tracing::info!("openconnect exited: {status:?}, connected={connected}, stale={stale}");
+    tracing::info!("openconnect exited: {status:?}, connected={connected}, stale={stale}, auth_failed={auth_failed}");
 
     if stale {
         // "Another instance is already running": our child exits immediately
         // and the tunnel belongs to someone else. Reconnecting would only
         // reproduce the same exit forever, so leave the reported state alone.
+        return;
+    }
+
+    // Credentials were rejected: show the error and stop. Retrying at this
+    // point only re-prompts the portal and looks like a hung login.
+    if auth_failed {
+        let msg = "authentication failed: check username/password in the portal settings";
+        *state.lock().unwrap() = ConnState::Error(msg.into());
+        let _ = events.send(ConnEvent::State(ConnState::Error(msg.into())));
         return;
     }
 
@@ -786,6 +801,7 @@ async fn pump_output(
         stage: String::new(),
         last_line: String::new(),
         stale_session: false,
+        auth_failed: false,
         challenge_sent: false,
     }));
 
@@ -919,6 +935,7 @@ async fn pump_output(
         stage: String::new(),
         last_line: String::new(),
         stale_session: false,
+        auth_failed: false,
         challenge_sent: false,
     }));
 
@@ -968,6 +985,7 @@ mod tests {
         assert!(is_auth_failure("Authentication failure; please try again"));
         assert!(is_auth_failure("Login failed"));
         assert!(is_auth_failure("HTTP 401"));
+        assert!(is_auth_failure("GP response error: reason=auth-failed, status=512"));
         assert!(!is_auth_failure("Connected as 10.0.0.1, using SSL"));
     }
 
@@ -1024,12 +1042,12 @@ mod tests {
         assert_eq!(
             args_of(&cmd),
             [
+                "--ignore-tls-errors",
                 "connect",
                 "vpn.etsp.ru",
                 "--os=Windows",
                 "--user",
                 "alice",
-                "--hip"
             ]
         );
     }

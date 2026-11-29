@@ -125,6 +125,9 @@ pub struct AppConfig {
 
 impl AppConfig {
     fn config_path() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("PALISADE_CONFIG") {
+            return Some(PathBuf::from(p));
+        }
         ProjectDirs::from("com", "Palisade", "palisade").map(|d| d.config_dir().join("config.json"))
     }
 
@@ -229,7 +232,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         // SAFETY: tests run single-threaded per process; we only read the var
         // inside AppConfig::load.
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", &tmp) };
+        unsafe { std::env::set_var("PALISADE_CONFIG", tmp.join("nope.json")) };
         unsafe { std::env::set_var("GPCONNECT_SYSTEM_CONFIG", tmp.join("nope.json")) };
         assert_eq!(AppConfig::load(), AppConfig::default());
     }
