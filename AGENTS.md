@@ -132,7 +132,12 @@ and stores that handle, so taking it again from `child.stdin` writes nothing
 and gpclient blocks forever on `read_line()`. Portal auth rejection
 (`auth-failed` / `status=512`) is terminal: do not reconnect, show an error.
 Portal certificates that are not in the system store need `--ignore-tls-errors`
-(passed by the gpclient backend). Build with the MSVC target; Git Bash's
-`/usr/bin/link.exe` shadows the MSVC linker, so exclude it from PATH during
-cargo builds. Verified with `vpn.etsp.ru` (tunnel `GP Connect Tunnel`, routes
-`10.0.0.0/8`, `10.50.11.x`, `172.16.24.x`).
+(passed by the gpclient backend). `ksni` (StatusNotifier) does not exist on
+Windows, so `tray_win.rs` implements the tray with `Shell_NotifyIconW`; without
+it `close_to_tray` degrades into killing the app and tearing down the VPN.
+The `.exe` icon comes from `assets/palisade-icon.ico` embedded via
+`palisade-gui/build.rs` + `windres` (in MinGW's bin on PATH during builds).
+Build with the MSVC target; Git Bash's `/usr/bin/link.exe` shadows the MSVC
+linker, so exclude it from PATH during cargo builds. Verified with
+`vpn.etsp.ru` (tunnel `GP Connect Tunnel`, routes `10.0.0.0/8`, `10.50.11.x`,
+`172.16.24.x`).
