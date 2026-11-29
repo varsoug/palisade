@@ -404,8 +404,7 @@ fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
                 .arg(&portal.portal)
                 .arg("--os=Windows")
                 .arg("--user")
-                .arg(&portal.username)
-                .arg("--hip");
+                .arg(&portal.username);
             if portal.auth == crate::AuthMode::Saml {
                 // Without this gpclient opens its own embedded webview, which
                 // a CLI-spawned process cannot show or drive. `--browser`
@@ -485,7 +484,8 @@ fn spawn_openconnect(
         cmd.arg("--non-inter");
     }
     let mut child = cmd.spawn()?;
-    Ok((child, child.stdin.take()))
+    let stdin = child.stdin.take();
+    Ok((child, stdin))
 }
 
 #[cfg(target_os = "windows")]
@@ -918,7 +918,19 @@ async fn pump_output(
     let stderr = child.stderr.take();
     let stdout = child.stdout.take();
     let mut handles = Vec::new();
-    for s in [stderr, stdout].into_iter().flatten() {
+    if let Some(s) = stdout {
+        let (events, progress) = (events.clone(), Arc::clone(&progress));
+        let portal_name = portal.portal.clone();
+        handles.push(tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::info!("openconnect: {line}");
+                let _ = events.send(ConnEvent::Log(line.clone()));
+                process_line(&line, &events, &progress, &portal_name);
+            }
+        }));
+    }
+    if let Some(s) = stderr {
         let (events, progress) = (events.clone(), Arc::clone(&progress));
         let portal_name = portal.portal.clone();
         handles.push(tokio::spawn(async move {
