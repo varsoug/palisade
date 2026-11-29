@@ -7,9 +7,17 @@
 
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use ksni::blocking::TrayMethods as _;
+#[cfg(unix)]
 use ksni::{menu::StandardItem, Tray};
 use palisade_core::ConnState;
+
+#[cfg(windows)]
+#[path = "tray_win.rs"]
+mod tray_win;
+#[cfg(windows)]
+pub use tray_win::TrayHandle;
 
 /// What the tray should tell the user right now.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -63,6 +71,7 @@ pub enum TrayAction {
 }
 
 #[derive(Clone, Default)]
+#[cfg(unix)]
 struct Shared {
     state: TrayState,
     actions: Vec<TrayAction>,
@@ -73,11 +82,13 @@ struct Shared {
     dark: bool,
 }
 
+#[cfg(unix)]
 struct GpConnectTray {
     shared: Arc<Mutex<Shared>>,
 }
 
 /// Load a PNG icon into ksni's ARGB format (alpha first, then RGB).
+#[cfg(unix)]
 fn load_icon(png: &[u8]) -> Option<ksni::Icon> {
     let decoder = png::Decoder::new(std::io::Cursor::new(png));
     let mut reader = decoder.read_info().ok()?;
@@ -116,6 +127,7 @@ fn load_icon(png: &[u8]) -> Option<ksni::Icon> {
 
 /// The tray icon: the P-with-rampart mark, with a status overlay.
 /// Black on light desktops, white on dark ones.
+#[cfg(unix)]
 fn icon(state: &TrayState, dark: bool) -> Option<ksni::Icon> {
     let name = if state.busy {
         "running"
@@ -138,6 +150,7 @@ fn icon(state: &TrayState, dark: bool) -> Option<ksni::Icon> {
     load_icon(path)
 }
 
+#[cfg(unix)]
 impl Tray for GpConnectTray {
     fn id(&self) -> String {
         "palisade".into()
@@ -245,6 +258,7 @@ impl Tray for GpConnectTray {
     }
 }
 
+#[cfg(unix)]
 impl GpConnectTray {
     fn push(&mut self, action: TrayAction) {
         let wake = {
@@ -259,11 +273,13 @@ impl GpConnectTray {
 }
 
 /// Handle to a running tray.
+#[cfg(unix)]
 pub struct TrayHandle {
     shared: Arc<Mutex<Shared>>,
     handle: Option<ksni::blocking::Handle<GpConnectTray>>,
 }
 
+#[cfg(unix)]
 impl TrayHandle {
     /// Start the tray. Returns None when the desktop has no StatusNotifier
     /// host (plain X11/GNOME without an extension, headless sessions), in
