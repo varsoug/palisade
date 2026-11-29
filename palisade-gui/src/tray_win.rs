@@ -123,6 +123,15 @@ extern "system" {
     fn SetForegroundWindow(hwnd: isize) -> i32;
 }
 
+static GUI_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+
+fn push_action(actions: &Mutex<Vec<TrayAction>>, action: TrayAction) {
+    actions.lock().unwrap().push(action);
+    if let Some(ctx) = GUI_CTX.lock().unwrap().as_ref() {
+        ctx.request_repaint();
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -166,17 +175,17 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: isize, l: isize) ->
             PostMessageW(hwnd, 0x0050, 0, 0); // WM_NULL
             match picked as u32 {
                 ID_SHOW => {
-                    ctx.actions.lock().unwrap().push(TrayAction::ShowWindow);
+                    push_action(&ctx.actions, TrayAction::ShowWindow);
                 }
                 ID_TOGGLE => {
-                    ctx.actions.lock().unwrap().push(if ctx.shared.connected || ctx.shared.busy {
+                    push_action(&ctx.actions, if ctx.shared.connected || ctx.shared.busy {
                         TrayAction::Disconnect
                     } else {
                         TrayAction::Connect
                     });
                 }
                 ID_QUIT => {
-                    ctx.actions.lock().unwrap().push(TrayAction::Quit);
+                    push_action(&ctx.actions, TrayAction::Quit);
                 }
                 _ => {}
             }
@@ -193,6 +202,7 @@ enum Command {
 
 pub struct TrayHandle {
     actions: Arc<Mutex<Vec<TrayAction>>>,
+    ctx: Mutex<Option<egui::Context>>,
     hwnd: Arc<Mutex<isize>>,
     thread_id: u32,
     tx: Sender<Command>,
@@ -218,6 +228,7 @@ impl TrayHandle {
 
         Some(Self {
             actions,
+            ctx: Mutex::new(None),
             hwnd: hwnd_slot,
             thread_id,
             tx,
@@ -347,7 +358,10 @@ impl TrayHandle {
         let _ = self.tx.send(Command::Update { state, connected, busy });
     }
 
-    pub fn attach(&self, _ctx: egui::Context) {}
+    pub fn attach(&self, ctx: egui::Context) {
+        *self.ctx.lock().unwrap() = Some(ctx.clone());
+        *GUI_CTX.lock().unwrap() = Some(ctx);
+    }
 
     pub fn take_actions(&self) -> Vec<TrayAction> {
         std::mem::take(&mut self.actions.lock().unwrap())
