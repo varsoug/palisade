@@ -400,7 +400,8 @@ fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
             //
             // `--os` takes the full name here (Linux|Windows|Mac), unlike
             // openconnect's `--os=win`.
-            cmd.arg("connect")
+            cmd.arg("--ignore-tls-errors")
+                .arg("connect")
                 .arg(&portal.portal)
                 .arg("--os=Windows")
                 .arg("--user")
