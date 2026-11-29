@@ -116,3 +116,23 @@ the rustup binary does NOT run (NixOS); use the dev shell.
 There is no installer automation yet. Release builds are plain
 `cargo build --release`; Windows builds are unsigned (document SmartScreen in
 the README when adding an installer).
+
+Non-NixOS Debian/X11 deployment gotchas (gpclient PATH shadowing, forced
+`--hip`, pkexec cwd, verified tunnelling results) are recorded in
+[`docs/debian-x11-notes.md`](docs/debian-x11-notes.md).
+
+Windows deployment (verified on Windows 11 / GPU Connect 3.7.1): the GUI
+self-elevates via `ShellExecuteW(runas)` with `SW_HIDE` so gpclient gets the
+high-integrity token it requires without showing a console. Both keyring
+backends are enabled (`linux-native-sync-persistent` + `windows-native`), so
+passwords live in Windows Credential Manager (`palisade` service). On Windows
+child stdin is a pipe, not a PTY: the password must be written from
+`pump_output` through the handle in `input_slot` — `spawn_openconnect` takes
+and stores that handle, so taking it again from `child.stdin` writes nothing
+and gpclient blocks forever on `read_line()`. Portal auth rejection
+(`auth-failed` / `status=512`) is terminal: do not reconnect, show an error.
+Portal certificates that are not in the system store need `--ignore-tls-errors`
+(passed by the gpclient backend). Build with the MSVC target; Git Bash's
+`/usr/bin/link.exe` shadows the MSVC linker, so exclude it from PATH during
+cargo builds. Verified with `vpn.etsp.ru` (tunnel `GP Connect Tunnel`, routes
+`10.0.0.0/8`, `10.50.11.x`, `172.16.24.x`).
