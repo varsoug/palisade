@@ -400,12 +400,12 @@ fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
             //
             // `--os` takes the full name here (Linux|Windows|Mac), unlike
             // openconnect's `--os=win`.
-            cmd.arg("connect")
+            cmd.arg("--ignore-tls-errors")
+                .arg("connect")
                 .arg(&portal.portal)
                 .arg("--os=Windows")
                 .arg("--user")
-                .arg(&portal.username)
-                .arg("--hip");
+                .arg(&portal.username);
             if portal.auth == crate::AuthMode::Saml {
                 // Without this gpclient opens its own embedded webview, which
                 // a CLI-spawned process cannot show or drive. `--browser`
@@ -480,12 +480,22 @@ fn spawn_openconnect(
                 "password auth requires a password",
             ));
         }
-        cmd.arg("--passwd-on-stdin").arg("--non-inter");
-    } else {
+        match portal.backend {
+            crate::Backend::Openconnect => {
+                cmd.arg("--passwd-on-stdin").arg("--non-inter");
+            }
+            crate::Backend::Gpclient => {
+                cmd.arg("--passwd-on-stdin");
+            }
+        }
+    } else if portal.backend == crate::Backend::Openconnect {
         cmd.arg("--non-inter");
     }
     let mut child = cmd.spawn()?;
-    Ok((child, child.stdin.take()))
+    // Leave stdin on the child: pump_output takes it and writes the password
+    // there, so the handle stays available for the whole session.
+    let stdin = child.stdin.take();
+    Ok((child, stdin))
 }
 
 #[cfg(target_os = "windows")]
@@ -508,6 +518,9 @@ struct Progress {
     /// The attempt found a tunnel started by an earlier run instead of
     /// establishing its own. Not a connect: it must not trigger reconnect.
     stale_session: bool,
+    /// Credentials were rejected by the portal. Reconnecting in a tight loop
+    /// would just reproduce the same failure, so finish with an error instead.
+    auth_failed: bool,
     info: TunnelInfo,
     stage: String,
     last_line: String,
@@ -533,6 +546,7 @@ fn process_line(
         let _ = events.send(ConnEvent::State(ConnState::Connected(p.info.clone())));
     } else {
         if is_auth_failure(line) {
+            p.auth_failed = true;
             let _ = events.send(ConnEvent::State(ConnState::Error(
                 "authentication failed".into(),
             )));
@@ -569,6 +583,7 @@ fn process_line(
 /// OpenConnect prints "Enter login credentials" whenever it starts a fresh
 /// authentication dialog — including after a retry, when the password field is
 /// asked for again rather than a one-time code.
+#[cfg(any(unix, test))]
 fn is_login_prompt(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     l.contains("enter login credentials") || l.contains("enter your username")
@@ -670,6 +685,8 @@ fn is_auth_failure(line: &str) -> bool {
         "bad credentials",
         "401",
         "authfailed",
+        "auth-failed",
+        "status=512",
     ]
     .iter()
     .any(|p| l.contains(p))
@@ -688,17 +705,26 @@ async fn finish_child(
     input_slot: InputSlot,
 ) {
     let status = child.wait().await.ok();
-    let (connected, stale) = {
+    let (connected, stale, auth_failed) = {
         let p = progress.lock().unwrap();
-        (p.connected, p.stale_session)
+        (p.connected, p.stale_session, p.auth_failed)
     };
     *input_slot.lock().unwrap() = None;
-    tracing::info!("openconnect exited: {status:?}, connected={connected}, stale={stale}");
+    tracing::info!("openconnect exited: {status:?}, connected={connected}, stale={stale}, auth_failed={auth_failed}");
 
     if stale {
         // "Another instance is already running": our child exits immediately
         // and the tunnel belongs to someone else. Reconnecting would only
         // reproduce the same exit forever, so leave the reported state alone.
+        return;
+    }
+
+    // Credentials were rejected: show the error and stop. Retrying at this
+    // point only re-prompts the portal and looks like a hung login.
+    if auth_failed {
+        let msg = "authentication failed: check username/password in the portal settings";
+        *state.lock().unwrap() = ConnState::Error(msg.into());
+        let _ = events.send(ConnEvent::State(ConnState::Error(msg.into())));
         return;
     }
 
@@ -778,6 +804,7 @@ async fn pump_output(
         stage: String::new(),
         last_line: String::new(),
         stale_session: false,
+        auth_failed: false,
         challenge_sent: false,
     }));
 
@@ -893,16 +920,18 @@ async fn pump_output(
 ) {
     use tokio::io::AsyncWriteExt;
 
-    // Password via --passwd-on-stdin, then keep stdin open.
+    // On Windows stdin is a pipe (not a PTY). The handle was taken in
+    // spawn_openconnect and stored in input_slot; take it back to write the
+    // password, then return it for any follow-up prompts.
     if portal.auth == crate::AuthMode::Password {
-        if let Some(mut input) = child.stdin.take() {
-            if let Some(pw) = &password {
-                let _ = input.write_all(pw.as_bytes()).await;
-                let _ = input.write_all(b"\n").await;
-                let _ = input.flush().await;
-            }
-            *input_slot.lock().unwrap() = Some(input);
+        let mut handle = input_slot.lock().unwrap().take();
+        if let (Some(input), Some(pw)) = (handle.as_mut(), password.as_deref()) {
+            let _ = input.write_all(pw.as_bytes()).await;
+            let _ = input.write_all(b"\n").await;
+            let _ = input.flush().await;
+            tracing::info!("password written to gpclient stdin");
         }
+        *input_slot.lock().unwrap() = handle;
     }
 
     let progress = Arc::new(Mutex::new(Progress {
@@ -911,6 +940,7 @@ async fn pump_output(
         stage: String::new(),
         last_line: String::new(),
         stale_session: false,
+        auth_failed: false,
         challenge_sent: false,
     }));
 
@@ -918,7 +948,19 @@ async fn pump_output(
     let stderr = child.stderr.take();
     let stdout = child.stdout.take();
     let mut handles = Vec::new();
-    for s in [stderr, stdout].into_iter().flatten() {
+    if let Some(s) = stdout {
+        let (events, progress) = (events.clone(), Arc::clone(&progress));
+        let portal_name = portal.portal.clone();
+        handles.push(tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::info!("openconnect: {line}");
+                let _ = events.send(ConnEvent::Log(line.clone()));
+                process_line(&line, &events, &progress, &portal_name);
+            }
+        }));
+    }
+    if let Some(s) = stderr {
         let (events, progress) = (events.clone(), Arc::clone(&progress));
         let portal_name = portal.portal.clone();
         handles.push(tokio::spawn(async move {
@@ -948,6 +990,9 @@ mod tests {
         assert!(is_auth_failure("Authentication failure; please try again"));
         assert!(is_auth_failure("Login failed"));
         assert!(is_auth_failure("HTTP 401"));
+        assert!(is_auth_failure(
+            "GP response error: reason=auth-failed, status=512"
+        ));
         assert!(!is_auth_failure("Connected as 10.0.0.1, using SSL"));
     }
 
@@ -1004,12 +1049,12 @@ mod tests {
         assert_eq!(
             args_of(&cmd),
             [
+                "--ignore-tls-errors",
                 "connect",
                 "vpn.etsp.ru",
                 "--os=Windows",
                 "--user",
                 "alice",
-                "--hip"
             ]
         );
     }

@@ -536,6 +536,8 @@ impl Controller {
 
 fn main() -> Result<(), slint::PlatformError> {
     std::env::set_var("SLINT_BACKEND", "winit-skia-software");
+    #[cfg(windows)]
+    ensure_elevated();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -675,4 +677,57 @@ fn main() -> Result<(), slint::PlatformError> {
     let result = ui.run();
     controller.borrow().session.disconnect();
     result
+}
+
+/// gpclient's `connect` command requires a high-integrity token on Windows
+/// (it creates a system-wide TUN device). Relaunch ourselves elevated via
+/// ShellExecute with `SW_HIDE` so neither the GUI nor the VPN backend shows a
+/// console window.
+#[cfg(windows)]
+fn ensure_elevated() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> *mut std::ffi::c_void;
+        fn IsUserAnAdmin() -> i32;
+    }
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe {
+        if IsUserAnAdmin() != 0 {
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let file = wide(exe.as_os_str());
+        let verb = wide(OsStr::new("runas"));
+        let empty = [0u16];
+        let result = ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            empty.as_ptr(),
+            std::ptr::null(),
+            0, // SW_HIDE
+        );
+        if result as isize > 32 {
+            std::process::exit(0);
+        }
+        // Elevation declined: continue unelevated so the GUI can still open;
+        // the connect attempt will surface gpclient's own error.
+    }
 }

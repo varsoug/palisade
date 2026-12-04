@@ -65,7 +65,7 @@ component PortalList inherits VerticalLayout {
     callback add();
     spacing: 10px;
 
-    Flickable { vertical-stretch: 1; viewport-height: Math.max(360px, root.names.length * 74px);
+    Flickable { vertical-stretch: 1; content-height: Math.max(360px, root.names.length * 74px);
         VerticalLayout { spacing: 10px;
             for name[i] in root.names: Rectangle {
                 border-width: 1px; border-color: i == root.selected ? AppPalette.primary : #cfcfcf;
@@ -105,7 +105,7 @@ component LogView inherits Rectangle {
         Rectangle {
             vertical-stretch: 1;
             background: #ffffff; border-width: 1px; border-color: AppPalette.button-border; border-radius: 5px;
-            Flickable { viewport-height: Math.max(560px, root.lines.length * 22px);
+            Flickable { content-height: Math.max(560px, root.lines.length * 22px);
                 TextEdit { x: 10px; y: 8px; width: root.width - 20px; text: root.log-text; read-only: true; font-size: 11px; }
             }
         }
