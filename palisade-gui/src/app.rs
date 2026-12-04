@@ -327,7 +327,8 @@ impl GpConnect {
         let _ = self.session.connect(portal, None, bin);
     }
 
-    /// Binary from settings for `backend` (None = find it on PATH).
+    /// Binary from settings for `backend`, else the bundled one (None = find
+    /// it on PATH).
     fn bin_for(&self, backend: &Backend) -> Option<std::path::PathBuf> {
         self.config.settings.bin_for(backend)
     }
@@ -569,7 +570,11 @@ impl eframe::App for GpConnect {
                     ui.add(
                         egui::TextEdit::singleline(&mut settings.openconnect_bin)
                             .desired_width(ui.available_width())
-                            .hint_text("leave empty to find it on PATH"),
+                            .hint_text(if cfg!(windows) {
+                                "leave empty for the bundled copy or PATH"
+                            } else {
+                                "leave empty to find it on PATH"
+                            }),
                     );
                 });
                 ui.horizontal(|ui| {
@@ -577,7 +582,11 @@ impl eframe::App for GpConnect {
                     ui.add(
                         egui::TextEdit::singleline(&mut settings.gpclient_bin)
                             .desired_width(ui.available_width())
-                            .hint_text("leave empty to find it on PATH"),
+                            .hint_text(if cfg!(windows) {
+                                "leave empty for the bundled copy or PATH"
+                            } else {
+                                "leave empty to find it on PATH"
+                            }),
                     );
                 });
                 if settings != self.config.settings {

@@ -106,8 +106,10 @@ to read from a pipe.
 
 The backend is per portal (portal editor → **Backend**). Binary paths come from
 Settings → **openconnect binary** / **gpclient binary**; each empty field means
-"find that backend's binary on `PATH`" (`openconnect` and `gpclient`
-respectively). A path in **openconnect binary** is never used for a gpclient
+"use the bundled copy, else find that backend's binary on `PATH`". The bundled
+copy is `<name>\<name>.exe` next to `palisade.exe` and exists only on Windows:
+the release zip (`.github/workflows/release.yml`, run on `v*` tags or by hand)
+ships the official OpenConnect build in `openconnect\`. A path in **openconnect binary** is never used for a gpclient
 portal. The NixOS module points `openconnect_bin` at a sudo wrapper when
 `allowedUsers` is set.
 

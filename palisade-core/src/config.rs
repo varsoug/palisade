@@ -70,11 +70,12 @@ pub struct Settings {
     /// Connect to the last used portal as soon as the app starts, e.g. right
     /// after logging in when combined with `autostart`.
     pub connect_at_startup: bool,
-    /// OpenConnect binary to spawn. Empty string means "find `openconnect`
-    /// on PATH". The NixOS module sets this to a sudo wrapper.
+    /// OpenConnect binary to spawn. Empty string means "the bundled copy
+    /// (Windows release zip), else find `openconnect` on PATH". The NixOS
+    /// module sets this to a sudo wrapper.
     pub openconnect_bin: String,
     /// gpclient binary to spawn (`Backend::Gpclient` portals). Empty string
-    /// means "find `gpclient` on PATH".
+    /// means "the bundled copy (Windows), else find `gpclient` on PATH".
     pub gpclient_bin: String,
     /// Closing or minimising hides the window to the tray instead of quitting,
     /// so the VPN can keep running without a taskbar entry.
@@ -107,18 +108,32 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Configured binary for `backend`, or None to find it on PATH.
+    /// Configured binary for `backend`, else the bundled one, or None to
+    /// find it on PATH.
     pub fn bin_for(&self, backend: &Backend) -> Option<PathBuf> {
-        let s = match backend {
-            Backend::Openconnect => self.openconnect_bin.trim(),
-            Backend::Gpclient => self.gpclient_bin.trim(),
+        let (s, name) = match backend {
+            Backend::Openconnect => (self.openconnect_bin.trim(), "openconnect"),
+            Backend::Gpclient => (self.gpclient_bin.trim(), "gpclient"),
         };
         if s.is_empty() {
-            None
+            bundled_bin(name)
         } else {
             Some(PathBuf::from(s))
         }
     }
+}
+
+/// `<exe dir>\<name>\<name>.exe`, the layout of the Windows release zip.
+#[cfg(windows)]
+fn bundled_bin(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?.join(name).join(format!("{name}.exe"));
+    bin.is_file().then_some(bin)
+}
+
+#[cfg(not(windows))]
+fn bundled_bin(_name: &str) -> Option<PathBuf> {
+    None
 }
 
 /// The whole on-disk config (no secrets — those live in the keyring).
