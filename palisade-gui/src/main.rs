@@ -1,3 +1,7 @@
+// No console window behind the GUI on Windows; spawned backends get
+// CREATE_NO_WINDOW in palisade-core for the same reason.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod autostart;
 #[cfg(unix)]
@@ -52,8 +56,8 @@ fn main() -> eframe::Result<()> {
 
 /// gpclient's `connect` command requires a high-integrity token on Windows
 /// (it creates a system-wide TUN device). Relaunch ourselves elevated via
-/// ShellExecute with `SW_HIDE` so neither the GUI nor the VPN backend shows a
-/// console window.
+/// ShellExecute. The exe is a windows-subsystem app, so there is no console
+/// window to hide.
 #[cfg(windows)]
 fn ensure_elevated() {
     use std::ffi::OsStr;
@@ -93,7 +97,7 @@ fn ensure_elevated() {
             file.as_ptr(),
             empty.as_ptr(),
             std::ptr::null(),
-            0, // SW_HIDE
+            1, // SW_SHOWNORMAL
         );
         if result as isize > 32 {
             std::process::exit(0);

@@ -161,6 +161,24 @@ impl Drop for Session {
     }
 }
 
+fn backend_name(backend: &crate::Backend) -> &'static str {
+    match backend {
+        crate::Backend::Openconnect => "openconnect",
+        crate::Backend::Gpclient => "gpclient",
+    }
+}
+
+/// Keep console backends (gpclient, openconnect) from flashing a console
+/// window: the GUI is a windows-subsystem app with no console to share.
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_cmd: &mut Command) {}
+
 fn default_bin_for(backend: &crate::Backend) -> &'static str {
     match backend {
         crate::Backend::Openconnect => DEFAULT_OPENCONNECT_BIN,
@@ -253,10 +271,7 @@ async fn worker_loop(
                 let (child, input) = match spawned {
                     Ok(v) => v,
                     Err(e) => {
-                        let bin_name = match portal.backend {
-                            crate::Backend::Openconnect => "openconnect",
-                            crate::Backend::Gpclient => "gpclient",
-                        };
+                        let bin_name = backend_name(&portal.backend);
                         let msg = if e.kind() == io::ErrorKind::NotFound {
                             format!(
                                 "{bin_name} binary not found ({}) — install {bin_name} \
@@ -290,25 +305,14 @@ async fn worker_loop(
 /// device; SIGTERM is caught and the interface plus routes survive. Its own
 /// `disconnect` subcommand signals that process and cleans up, so run it
 /// through the same wrapper (which supplies the sudo).
-async fn disconnect_cleanup(portal: &PortalConfig, bin: &PathBuf) {
+async fn disconnect_cleanup(portal: &PortalConfig, bin: &std::path::Path) {
     if portal.backend != crate::Backend::Gpclient {
         return;
     }
-    let mut cmd = Command::new(bin);
-    cmd.arg("disconnect").kill_on_drop(true);
     tracing::info!("running {} disconnect", bin.display());
-    // A wrapper that asks for a sudo password would block forever, and this
-    // runs on the worker thread that services every other command.
-    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
-    let output = match output {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::info!("disconnect timed out after 15s; continuing");
-            return;
-        }
-    };
-    match output {
-        Ok(out) => {
+    match run_disconnect(bin).await {
+        None => tracing::info!("disconnect timed out after 15s; continuing"),
+        Some(Ok(out)) => {
             let text = String::from_utf8_lossy(&out.stdout);
             let err = String::from_utf8_lossy(&out.stderr);
             tracing::info!(
@@ -318,8 +322,20 @@ async fn disconnect_cleanup(portal: &PortalConfig, bin: &PathBuf) {
                 err.trim()
             );
         }
-        Err(e) => tracing::info!("disconnect failed to run: {e}"),
+        Some(Err(e)) => tracing::info!("disconnect failed to run: {e}"),
     }
+}
+
+/// Run `<bin> disconnect` with a 15 s limit (None on timeout). A wrapper that
+/// asks for a sudo password would otherwise block forever, and this runs on
+/// the worker thread that services every other command.
+async fn run_disconnect(bin: &std::path::Path) -> Option<io::Result<std::process::Output>> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("disconnect").kill_on_drop(true);
+    hide_console(&mut cmd);
+    tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()
 }
 
 /// Tear down a VPN session left behind by a previous run.
@@ -328,16 +344,9 @@ async fn disconnect_cleanup(portal: &PortalConfig, bin: &PathBuf) {
 /// makes every later connect fail with "another instance". Called at startup
 /// before the first connect uses `bin`.
 pub async fn clear_stale_session(bin: &std::path::Path) {
-    let mut cmd = Command::new(bin);
-    cmd.arg("disconnect").kill_on_drop(true);
-    // Same reason as `disconnect_cleanup`: never block the worker on a
-    // wrapper that may want a password.
-    let output = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::info!("startup cleanup timed out after 15s; continuing");
-            return;
-        }
+    let Some(output) = run_disconnect(bin).await else {
+        tracing::info!("startup cleanup timed out after 15s; continuing");
+        return;
     };
     match output {
         Ok(out) => {
@@ -426,6 +435,7 @@ fn build_command(
 
     // Dropping the pump task (abort/replace) must kill the child.
     cmd.kill_on_drop(true);
+    hide_console(&mut cmd);
     Ok(cmd)
 }
 
@@ -522,6 +532,7 @@ fn browser_opener() -> &'static str {
     "xdg-open"
 }
 
+#[derive(Default)]
 struct Progress {
     connected: bool,
     /// The attempt found a tunnel started by an earlier run instead of
@@ -758,10 +769,7 @@ async fn finish_child(
         *state.lock().unwrap() = ConnState::Disconnected;
         let _ = events.send(ConnEvent::State(ConnState::Disconnected));
     } else {
-        let bin_name = match portal.backend {
-            crate::Backend::Openconnect => "openconnect",
-            crate::Backend::Gpclient => "gpclient",
-        };
+        let bin_name = backend_name(&portal.backend);
         let msg = format!(
             "{bin_name} exited{}",
             status.map(|s| format!(" with {s}")).unwrap_or_default()
@@ -809,15 +817,7 @@ async fn pump_output(
         }
     }
 
-    let progress = Arc::new(Mutex::new(Progress {
-        connected: false,
-        info: TunnelInfo::default(),
-        stage: String::new(),
-        last_line: String::new(),
-        stale_session: false,
-        auth_failed: false,
-        challenge_sent: false,
-    }));
+    let progress = Arc::new(Mutex::new(Progress::default()));
 
     // Reader: blocking loop on the PTY master; unbounded mpsc::Sender is
     // usable from any thread, so parse lines right here.
@@ -945,33 +945,17 @@ async fn pump_output(
         *input_slot.lock().unwrap() = handle;
     }
 
-    let progress = Arc::new(Mutex::new(Progress {
-        connected: false,
-        info: TunnelInfo::default(),
-        stage: String::new(),
-        last_line: String::new(),
-        stale_session: false,
-        auth_failed: false,
-        challenge_sent: false,
-    }));
+    let progress = Arc::new(Mutex::new(Progress::default()));
 
     use tokio::io::AsyncBufReadExt;
     let stderr = child.stderr.take();
     let stdout = child.stdout.take();
+    let readers: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] = [
+        stdout.map(|s| Box::new(s) as _),
+        stderr.map(|s| Box::new(s) as _),
+    ];
     let mut handles = Vec::new();
-    if let Some(s) = stdout {
-        let (events, progress) = (events.clone(), Arc::clone(&progress));
-        let portal_name = portal.portal.clone();
-        handles.push(tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::info!("openconnect: {line}");
-                let _ = events.send(ConnEvent::Log(line.clone()));
-                process_line(&line, &events, &progress, &portal_name);
-            }
-        }));
-    }
-    if let Some(s) = stderr {
+    for s in readers.into_iter().flatten() {
         let (events, progress) = (events.clone(), Arc::clone(&progress));
         let portal_name = portal.portal.clone();
         handles.push(tokio::spawn(async move {

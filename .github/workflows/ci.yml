@@ -21,6 +21,20 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  # Windows is the primary target; the Linux job never compiles tray_win.rs
+  # and the other cfg(windows) code.
+  windows:
+    name: windows clippy / test / build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+
   nix:
     name: nix build / dev shell
     runs-on: ubuntu-latest

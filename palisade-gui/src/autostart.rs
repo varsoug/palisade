@@ -1,13 +1,20 @@
-//! Login autostart: creates or removes an XDG autostart entry.
+//! Login autostart.
 //!
-//! Written as a plain `.desktop` file in `$XDG_CONFIG_HOME/autostart`, which
-//! GNOME, KDE and most other desktops honour. Unlike a systemd user unit this
-//! needs no service manager API and no extra dependency.
+//! - Unix: a plain `.desktop` file in `$XDG_CONFIG_HOME/autostart`, which
+//!   GNOME, KDE and most other desktops honour. Unlike a systemd user unit
+//!   this needs no service manager API and no extra dependency.
+//! - Windows: a `Palisade` value under the per-user `Run` registry key,
+//!   managed through `reg.exe` so no registry crate is needed.
 
+#[cfg(windows)]
+pub use windows::{apply, is_enabled};
+
+#[cfg(not(windows))]
 use std::path::PathBuf;
 
 /// Apply the requested autostart state. Returns an error string suitable for
 /// showing in the UI; a no-op when the state already matches.
+#[cfg(not(windows))]
 pub fn apply(enabled: bool) -> Result<(), String> {
     let Some(path) = entry_path() else {
         return Err("no config directory for the autostart entry".into());
@@ -42,13 +49,86 @@ pub fn apply(enabled: bool) -> Result<(), String> {
 }
 
 /// Whether an autostart entry currently exists.
+#[cfg(not(windows))]
 pub fn is_enabled() -> bool {
     entry_path().map(|p| p.exists()).unwrap_or(false)
 }
 
+#[cfg(not(windows))]
 fn entry_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("autostart").join("palisade.desktop"))
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE: &str = "Palisade";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Full path: Palisade runs elevated, and a bare `reg` is looked up in
+    /// the exe's own (possibly user-writable) directory first.
+    fn reg_exe() -> PathBuf {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("reg.exe")
+    }
+
+    fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
+        Command::new(reg_exe())
+            .args(args)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    }
+
+    /// Apply the requested autostart state. Returns an error string suitable
+    /// for showing in the UI; a no-op when the state already matches.
+    pub fn apply(enabled: bool) -> Result<(), String> {
+        if !enabled {
+            if !is_enabled() {
+                return Ok(());
+            }
+            let out = reg(&["delete", RUN_KEY, "/v", VALUE, "/f"])
+                .map_err(|e| format!("could not run reg.exe: {e}"))?;
+            return if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "could not remove autostart entry: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            };
+        }
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("could not resolve the executable path: {e}"))?;
+        let data = format!("\"{}\"", exe.display());
+        let out = reg(&[
+            "add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &data, "/f",
+        ])
+        .map_err(|e| format!("could not run reg.exe: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "could not write autostart entry: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+
+    /// Whether the `Run` value currently exists.
+    pub fn is_enabled() -> bool {
+        reg(&["query", RUN_KEY, "/v", VALUE])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
 }

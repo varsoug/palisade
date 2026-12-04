@@ -5,6 +5,7 @@
 //! through a small shared cell, the same lock-free-of-async pattern the rest
 //! of the app uses.
 
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
