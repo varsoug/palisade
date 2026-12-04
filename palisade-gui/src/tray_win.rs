@@ -17,6 +17,9 @@ const WM_APP: u32 = 0x8000;
 const WM_TRAYICON: u32 = WM_APP + 1;
 /// Posted after queueing a `Command` so `GetMessageW` wakes up and drains it.
 const WM_USER_WAKE: u32 = WM_APP + 2;
+/// Posted by a second Palisade launch: show this instance's window.
+const WM_PALISADE_SHOW: u32 = WM_APP + 3;
+const TRAY_CLASS: &str = "PalisadeTrayClass";
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
@@ -98,6 +101,7 @@ extern "system" {
         param: *const std::ffi::c_void,
     ) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
     fn DefWindowProcW(hwnd: isize, msg: u32, w: isize, l: isize) -> isize;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
@@ -153,6 +157,13 @@ struct TrayContext {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: isize, l: isize) -> isize {
+    if msg == WM_PALISADE_SHOW {
+        let ctx = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayContext;
+        if let Some(ctx) = ctx.as_ref() {
+            push_action(&ctx.actions, TrayAction::ShowWindow);
+        }
+        return 0;
+    }
     if msg == WM_TRAYICON {
         let event = (l & 0xffff) as u32;
         let ctx = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext);
@@ -275,7 +286,7 @@ impl TrayHandle {
     ) {
         unsafe {
             let tid = GetCurrentThreadId();
-            let class_name = wide("PalisadeTrayClass");
+            let class_name = wide(TRAY_CLASS);
             let cls_result = RegisterClassW(&WndClassW {
                 style: 0,
                 lpfn_wnd_proc: wnd_proc
@@ -439,5 +450,15 @@ impl Drop for TrayHandle {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Ask an already running instance to show its window. False when none
+/// with a tray icon is running.
+pub fn activate_running() -> bool {
+    let class_name = wide(TRAY_CLASS);
+    unsafe {
+        let hwnd = FindWindowW(class_name.as_ptr(), ptr::null());
+        hwnd != 0 && PostMessageW(hwnd, WM_PALISADE_SHOW, 0, 0) != 0
     }
 }

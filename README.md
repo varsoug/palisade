@@ -174,6 +174,35 @@ cargo build --release --target x86_64-pc-windows-msvc
 OpenConnect on Windows needs a TUN/TAP driver; see the OpenConnect
 documentation. Builds are unsigned — expect SmartScreen warnings.
 
+## 🗺️ Roadmap: Slint UI
+
+The egui frontend is being replaced by [Slint](https://slint.dev): declarative
+`.slint` files plus a thin Rust bridge. `palisade-core` stays the source of
+truth (config, keyring, session, connection state); only `palisade-gui`
+changes.
+
+- **Starting point:** branch `sdd/slint-client` (`ui/*.slint`, `src/bridge.rs`,
+  design spec in `docs/superpowers/specs/2026-11-23-slint-client-design.md`).
+  It predates the Windows work on `main`, so port it onto `main` rather than
+  merging the branch.
+- **Mockups:** `docs/design-mockups/` (16 screens, `contact-sheet.png`, HTML
+  prototype in `app/index.html`). Build the UI from them, with three
+  deliberate deviations:
+  1. **Name:** the mockups say "GPConnect"; the window and tray say
+     "Palisade".
+  2. **Connected screen:** below the mockup's Portal / Username / Tunnel IP
+     rows, add a collapsible **Connection details** block: split/full mode,
+     routes, gateway, transport, DNS, traffic, subnet-conflict and WSL
+     warnings, and a **Copy** button (data: `TunnelInfo` + `netinfo::NetInfo`).
+  3. **Settings:** add the gpclient toggles that the mockup lacks:
+     "Ignore TLS certificate errors" (`gpclient_ignore_tls_errors`) and
+     "Submit HIP report" (`gpclient_hip`).
+- **Keep:** Windows tray, self-elevation, single instance, HKCU autostart,
+  backends next to the exe, close-to-tray, password/OTP dialogs, keyring-only
+  secrets.
+- **Done when:** feature parity with the egui UI, egui removed, Windows and
+  Linux/Nix CI green, Windows release zip still builds.
+
 ## 🤝 Contributing
 
 Bug reports and pull requests are welcome. Please open an issue first for

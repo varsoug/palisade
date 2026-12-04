@@ -163,7 +163,7 @@ impl AppConfig {
         }
         // System-wide fallback (written by the NixOS module): only used when
         // the user has no config of their own. Overridable for tests.
-        let system_path = std::env::var("GPCONNECT_SYSTEM_CONFIG")
+        let system_path = std::env::var("PALISADE_SYSTEM_CONFIG")
             .unwrap_or_else(|_| "/etc/palisade/config.json".into());
         std::fs::read_to_string(system_path)
             .ok()
@@ -256,7 +256,7 @@ mod tests {
         // SAFETY: tests run single-threaded per process; we only read the var
         // inside AppConfig::load.
         unsafe { std::env::set_var("PALISADE_CONFIG", tmp.join("nope.json")) };
-        unsafe { std::env::set_var("GPCONNECT_SYSTEM_CONFIG", tmp.join("nope.json")) };
+        unsafe { std::env::set_var("PALISADE_SYSTEM_CONFIG", tmp.join("nope.json")) };
         assert_eq!(AppConfig::load(), AppConfig::default());
     }
 }
