@@ -99,7 +99,11 @@ fn ensure_elevated() {
             std::ptr::null(),
             1, // SW_SHOWNORMAL
         );
-        if result as isize > 32 {
+        // > 32: the elevated copy started. 5 (SE_ERR_ACCESSDENIED): the user
+        // declined UAC; an unelevated copy cannot bring a tunnel up and would
+        // keep the single-instance lock from a later elevated launch.
+        let code = result as isize;
+        if code > 32 || code == 5 {
             std::process::exit(0);
         }
         // Elevation declined: continue unelevated so the GUI can still open;
