@@ -4,8 +4,8 @@ GlobalProtect is Palo Alto's corporate VPN. The official client is closed,
 heavy and Windows-only. **Palisade is an open-source alternative**: a small
 native GUI client that speaks the GlobalProtect protocol through
 [OpenConnect](https://www.infradead.org/openconnect/) — no webview, no Qt/GTK
-runtime, single binary. NixOS is a first-class target: the repo is a flake with
-a package, a NixOS module, and a dev shell.
+runtime, single binary. **Windows is the primary platform.** Linux (including
+a NixOS flake with a package, module and dev shell) and macOS are best-effort.
 
 ## ✨ Features
 
@@ -17,8 +17,8 @@ a package, a NixOS module, and a dev shell.
 | 🔑 **Two auth modes** | Username/password and SAML SSO via your own browser (OpenConnect `--external-browser`). One-time-code (MFA) prompts are answered in a small dialog. |
 | 🧩 **Two backends** | Drive the tunnel with the `openconnect` CLI (default) or with `gpclient`, which performs the portal login itself and presents a different client profile to the portal. |
 | 🧅 **Real VPN** | Portal discovery, gateway connect, ESP tunnel, reconnect on unexpected drop, live log view. |
-| 🐧 **NixOS-first** | `nix build`, a `services.palisade` NixOS module (declarative portals, sudo wrapper, keyring), and a ready dev shell. |
-| 🪟 **Windows target** | Builds for Windows; OpenConnect handles the tunnel (unsigned builds for now). |
+| 🪟 **Windows first** | The primary platform: tray, self-elevation, Credential Manager, connection details (split/full tunnel, routes, DNS) and a release zip with OpenConnect bundled (unsigned builds for now). |
+| 🐧 **Linux / NixOS** | `nix build`, a `services.palisade` NixOS module (declarative portals, sudo wrapper, keyring), and a ready dev shell. |
 | 📋 **Error mapping** | Failure messages mapped to the official client's taxonomy (see `docs/protocol-notes.md`, REA-backed RE notes). |
 
 ## 🚀 Usage

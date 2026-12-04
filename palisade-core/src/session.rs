@@ -32,8 +32,15 @@ pub enum ConnState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TunnelInfo {
+    /// The portal host the user connected to.
     pub gateway: String,
     pub ip: String,
+    /// Address of the gateway, from openconnect's `Connected to <ip>:<port>`.
+    pub gateway_ip: String,
+    /// "IPsec (ESP)" or "SSL (HTTPS)"; empty when the backend did not say.
+    pub transport: String,
+    /// HIP report result, None when no HIP line was seen.
+    pub hip: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -555,7 +562,11 @@ fn process_line(
     portal: &str,
 ) {
     let mut p = progress.lock().unwrap();
+    let details_changed = update_details(line, &mut p.info);
     if p.connected {
+        if details_changed {
+            let _ = events.send(ConnEvent::State(ConnState::Connected(p.info.clone())));
+        }
         p.last_line = line.to_string();
         return;
     }
@@ -582,7 +593,7 @@ fn process_line(
             p.stale_session = true;
             let _ = events.send(ConnEvent::State(ConnState::Connected(TunnelInfo {
                 gateway: portal.to_string(),
-                ip: String::new(),
+                ..TunnelInfo::default()
             })));
         }
         if let Some(stage) = stage_for_line(line, &p.stage) {
@@ -607,6 +618,38 @@ fn process_line(
 fn is_login_prompt(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     l.contains("enter login credentials") || l.contains("enter your username")
+}
+
+/// Pick up details printed around "Connected as": the gateway address, the
+/// transport (ESP replaces the initial HTTPS tunnel a moment later) and the
+/// HIP result. Returns true when anything changed.
+fn update_details(line: &str, info: &mut TunnelInfo) -> bool {
+    let before = info.clone();
+    if let Some((host, port)) = line
+        .trim()
+        .strip_prefix("Connected to ")
+        .and_then(|rest| rest.rsplit_once(':'))
+    {
+        if host.parse::<std::net::IpAddr>().is_ok() && port.parse::<u16>().is_ok() {
+            info.gateway_ip = host.to_string();
+        }
+    }
+    let l = line.to_ascii_lowercase();
+    if l.contains("esp session established") || l.contains("esp tunnel connected") {
+        info.transport = "IPsec (ESP)".into();
+    } else if l.contains("using https instead")
+        || (info.transport.is_empty() && l.contains("connected as") && l.contains("using ssl"))
+    {
+        info.transport = "SSL (HTTPS)".into();
+    }
+    if l.contains("hip report") {
+        if l.contains("success") {
+            info.hip = Some(true);
+        } else if l.contains("fail") || l.contains("error") {
+            info.hip = Some(false);
+        }
+    }
+    *info != before
 }
 
 /// Recognise a successful tunnel from either backend's wording.
@@ -1243,5 +1286,28 @@ mod tests {
         });
         rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("Session::drop deadlocked");
+    }
+
+    #[test]
+    fn details_from_openconnect_lines() {
+        let mut info = TunnelInfo::default();
+        assert!(update_details("Connected to 31.13.33.196:443", &mut info));
+        assert!(update_details(
+            "Connected as 172.16.24.203, using SSL, with ESP in progress",
+            &mut info
+        ));
+        assert_eq!(info.transport, "SSL (HTTPS)");
+        assert!(update_details(
+            "ESP session established with server",
+            &mut info
+        ));
+        assert!(update_details(
+            "HIP report submitted successfully.",
+            &mut info
+        ));
+        assert!(!update_details("Connected to VPN, pipe_fd: 14", &mut info));
+        assert_eq!(info.gateway_ip, "31.13.33.196");
+        assert_eq!(info.transport, "IPsec (ESP)");
+        assert_eq!(info.hip, Some(true));
     }
 }
