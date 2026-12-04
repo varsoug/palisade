@@ -1,0 +1,67 @@
+name: Windows release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "packaging/windows/**"]
+
+permissions:
+  contents: write
+
+env:
+  # Official OpenConnect Windows build, kept forever for tagged releases.
+  OPENCONNECT_VERSION: v9.21
+  OPENCONNECT_SHA256: 6ee9e8eb9bc59ef70bb0717df7f99703f8a2ccd11d8e45d58a61f9a2e6ef7d00
+  WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+
+jobs:
+  windows-zip:
+    name: palisade-windows-x64.zip
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+
+      - name: Fetch OpenConnect
+        run: |
+          inst="openconnect-installer-MinGW64-GnuTLS-${OPENCONNECT_VERSION}.exe"
+          curl -fsSL -o oc.zip "https://gitlab.com/api/v4/projects/openconnect%2Fopenconnect/jobs/artifacts/${OPENCONNECT_VERSION}/download?job=persist-windows-builds-for-tagged-releases"
+          7z e -y oc.zip "$inst" > /dev/null
+          echo "${OPENCONNECT_SHA256}  $inst" | sha256sum -c -
+          7z x -y -ooc "$inst" > /dev/null
+          rm -rf 'oc/$PLUGINSDIR'
+          for f in openconnect.exe wintun.dll vpnc-script-win.js; do test -f "oc/$f"; done
+
+      - name: Assemble zip
+        run: |
+          d=dist/Palisade
+          mkdir -p "$d/licenses"
+          cp target/release/palisade.exe "$d/"
+          cp -r oc "$d/openconnect"
+          cp packaging/windows/THIRD-PARTY.txt "$d/"
+          curl -fsSL -o "$d/licenses/Palisade-GPL-3.0.txt" https://www.gnu.org/licenses/gpl-3.0.txt
+          curl -fsSL -o "$d/licenses/OpenConnect-LGPL-2.1.txt" "https://gitlab.com/openconnect/openconnect/-/raw/${OPENCONNECT_VERSION}/COPYING.LGPL"
+          curl -fsSL -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo "${WINTUN_SHA256}  wintun.zip" | sha256sum -c -
+          7z e -y -o"$d/licenses" wintun.zip wintun/LICENSE.txt > /dev/null
+          mv "$d/licenses/LICENSE.txt" "$d/licenses/Wintun.txt"
+          (cd dist && 7z a -tzip ../palisade-windows-x64.zip Palisade > /dev/null)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: palisade-windows-x64
+          path: palisade-windows-x64.zip
+
+      - name: Attach to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" palisade-windows-x64.zip --clobber \
+            || gh release create "$GITHUB_REF_NAME" palisade-windows-x64.zip --generate-notes

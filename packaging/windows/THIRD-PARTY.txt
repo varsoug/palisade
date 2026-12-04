@@ -1,0 +1,23 @@
+Palisade for Windows: bundled third-party software
+==================================================
+
+palisade.exe
+    Palisade, GPL-3.0-or-later. Source: https://github.com/varsoug/palisade
+    License text: licenses/Palisade-GPL-3.0.txt
+
+openconnect\
+    The unmodified official OpenConnect Windows build (MinGW64/GnuTLS
+    installer from the OpenConnect project's GitLab CI), extracted.
+    Version and checksum: see .github/workflows/release.yml.
+    Source: https://gitlab.com/openconnect/openconnect
+
+    openconnect.exe, libopenconnect-5.dll, list-system-keys.exe: LGPL-2.1
+        (licenses/OpenConnect-LGPL-2.1.txt)
+    vpnc-script-win.js: GPL-2.0-or-later,
+        https://gitlab.com/openconnect/vpnc-scripts
+    wintun.dll: Wintun prebuilt-binaries license (licenses/Wintun.txt),
+        https://www.wintun.net
+    GnuTLS, Nettle/Hogweed, GMP, libtasn1, libxml2, zlib, lz4, stoken,
+    libiconv, gettext (libintl), libgcc, winpthreads: their respective free
+    licenses (LGPL/GPL/MIT/BSD/zlib); the sources are the Fedora MinGW
+    packages the upstream build uses.
