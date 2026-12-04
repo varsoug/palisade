@@ -718,9 +718,11 @@ async fn finish_child(
         return;
     }
 
-    // Credentials were rejected: show the error and stop. Retrying at this
-    // point only re-prompts the portal and looks like a hung login.
-    if auth_failed {
+    // Credentials were rejected before a tunnel came up: show the error and
+    // stop. Retrying at this point only re-prompts the portal and looks like
+    // a hung login. A failure line followed by a successful connect (e.g. a
+    // rejected cookie, then a password login) must still allow reconnect.
+    if auth_failed && !connected {
         let msg = "authentication failed: check username/password in the portal settings";
         *state.lock().unwrap() = ConnState::Error(msg.into());
         let _ = events.send(ConnEvent::State(ConnState::Error(msg.into())));
