@@ -2,6 +2,10 @@ import { Button, CheckBox, LineEdit, TextEdit } from "std-widgets.slint";
 import { AppPalette as Palette, StatusDot, PrimaryButton, SmallButton, FieldLabel, SectionTitle } from "theme.slint";
 
 export component PortalEditorDialog inherits Rectangle {
+    background: Palette.panel-bg;
+    border-width: 1px;
+    border-color: Palette.panel-border;
+    border-radius: 8px;
     in-out property <bool> is-new: true;
     in-out property <string> name;
     in-out property <string> host;
@@ -64,6 +68,10 @@ export component PortalEditorDialog inherits Rectangle {
 }
 
 export component PasswordDialog inherits Rectangle {
+    background: Palette.panel-bg;
+    border-width: 1px;
+    border-color: Palette.panel-border;
+    border-radius: 8px;
     in-out property <string> portal-name;
     in-out property <string> portal-host;
     in-out property <string> username;
@@ -104,6 +112,10 @@ export component PasswordDialog inherits Rectangle {
 }
 
 export component VerificationDialog inherits Rectangle {
+    background: Palette.panel-bg;
+    border-width: 1px;
+    border-color: Palette.panel-border;
+    border-radius: 8px;
     in-out property <string> message;
     in-out property <string> code;
 

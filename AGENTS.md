@@ -6,9 +6,9 @@ Guidance for AI coding agents working in this repository.
 
 Palisade is an **open-source, cross-platform GUI client for Palo Alto
 GlobalProtect VPN** — a free alternative to the official GlobalProtect client.
-Written in Rust with a native egui (eframe, glow backend) UI: no webview, no
-Qt/GTK, single small binary. Windows is the primary target, Linux/macOS
-best-effort.
+Written in Rust with a native Slint UI (`winit-skia-software` backend): no
+webview, no Qt/GTK, single small binary. Windows is the primary target,
+Linux/macOS best-effort.
 
 The GlobalProtect protocol itself is **not reimplemented** — it is delegated to
 an external program, chosen per portal (`PortalConfig.backend`):
@@ -31,14 +31,15 @@ config, and the OS keyring.
     - `Backend::Openconnect` — `openconnect --protocol=gp --os=win --user U`
       with optional `--csd-wrapper` (HIP), `--external-browser=xdg-open|open|cmd`
       (SAML) and the portal host last; password goes over stdin/PTY.
-    - `Backend::Gpclient` — `gpclient connect <portal> --os=Windows --user U --hip`
-      (note: gpclient wants `Windows`, openconnect wants `win`). A gpclient
-      portal looks up `Settings.gpclient_bin` (default `gpclient` on `PATH`);
-      it must never be launched through the `openconnect_bin` wrapper.
-      gpclient does the portal login over HTTP and submits HIP itself. It
-      requires a TTY for its prompts (`inquire` bails with "The input device is
-      not a TTY"), which is why the PTY above is mandatory for this backend;
-      `--passwd-on-stdin` does not work.
+    - `Backend::Gpclient` — `gpclient --ignore-tls-errors connect <portal>
+      --os=Windows --user U` (+ `--browser` for SAML) (note: gpclient wants
+      `Windows`, openconnect wants `win`). A gpclient portal looks up
+      `Settings.gpclient_bin` (default `gpclient` on `PATH`); it must never be
+      launched through the `openconnect_bin` wrapper. gpclient does the portal
+      login over HTTP and submits HIP itself. On Unix it requires a TTY for
+      its prompts (`inquire` bails with "The input device is not a TTY"). On
+      Windows child stdin is a pipe and the password is written from
+      `pump_output` through the `input_slot` handle (see Deployment).
     On Unix the child runs on a PTY so follow-up prompts can be answered; echo
     is disabled before spawn and the password/OTP are only ever written to the
     PTY, never passed as argv. The pump task parses "Connected as …"/auth-failure
@@ -49,9 +50,18 @@ config, and the OS keyring.
     platform config dir. **Contains no secrets.**
   - `src/lib.rs` — keyring helpers (`keyring` crate, service `palisade`,
     account `portal|username`). Secrets never touch disk.
-- `palisade-gui/` — egui binary (`palisade`): portal list editor, password
-  prompt window, connect/disconnect, rolling log view, settings.
-  `src/app.rs` holds all UI code.
+- `ui/` — Slint markup: `app.slint` (main window), `dialogs.slint`
+  (password/verification/portal-editor/settings panels), `theme.slint`
+  (palette + small widgets). Compiled by `slint-build` in
+  `palisade-gui/build.rs`.
+- `palisade-gui/` — Slint binary (`palisade`): portal list editor, password
+  prompt, connect/disconnect, rolling log view, settings, system tray.
+  `src/main.rs` holds the `Controller` (all state lives in Rust; Slint only
+  renders properties and emits callbacks), `src/bridge.rs` is the pure
+  state→UI mapping (unit-tested), `src/tray.rs` is the Unix StatusNotifier
+  tray and `src/tray_win.rs` the Windows `Shell_NotifyIconW` tray.
+  `src/autostart.rs` is XDG-only (Linux); `src/single_instance.rs` guards
+  against a second instance.
 - `flake.nix`, `module.nix`, `shell.nix`, `nix/` — NixOS-first packaging:
   `nix/package.nix` (buildRustPackage + wrapProgram: openconnect on PATH,
   GL/Wayland/X11 runtime libs), `module.nix` (NixOS module:
@@ -92,11 +102,17 @@ the rustup binary does NOT run (NixOS); use the dev shell.
 
 ## Conventions and cautions
 
-- Keep the GUI dependency-light: no webview, no heavy widget frameworks. egui
-  is used with `default-features = false` and only `glow` + `x11`/`wayland`.
+- Keep the GUI dependency-light: no webview, no heavy widget frameworks. The
+  UI is Slint (`slint = "1.9"`, `backend-winit` + `renderer-skia`, software
+  rasterizer via `SLINT_BACKEND=winit-skia-software`).
+- Slint `PopupWindow` only opens on an explicit `.show()` call — an `if`
+  inside it does NOT auto-open. All dialogs are therefore in-window overlays
+  in `app.slint` (`dialog-overlay`), not popups; do not reintroduce
+  `PopupWindow` for them or the dimming layer will swallow every click while
+  the dialog stays invisible.
 - Nothing async in the GUI crate; all async work happens inside
-  `palisade-core`'s session thread. UI communicates via `mpsc` channels and
-  `try_recv` each frame.
+  `palisade-core`'s session thread. The `Controller` drains `ConnEvent`s and
+  polls tray actions on a 50 ms `slint::Timer`.
 - The session worker must never die from a failed openconnect run — failures
   become `ConnState::Error` events, not panics.
 - Passwords are only in the OS keyring. Never add code that writes secrets to
@@ -132,9 +148,24 @@ and stores that handle, so taking it again from `child.stdin` writes nothing
 and gpclient blocks forever on `read_line()`. Portal auth rejection
 (`auth-failed` / `status=512`) is terminal: do not reconnect, show an error.
 Portal certificates that are not in the system store need `--ignore-tls-errors`
-(passed by the gpclient backend). `ksni` (StatusNotifier) does not exist on
-Windows, so `tray_win.rs` implements the tray with `Shell_NotifyIconW`; without
-it `close_to_tray` degrades into killing the app and tearing down the VPN.
+(passed by the gpclient backend). On GP Connect 3.x the `gpclient connect`
+command hands the tunnel to the `GPConnect` Windows service
+(`gpservice.exe`): there is no `gpclient disconnect` subcommand and the tunnel
+survives `gpclient.exe` exiting. `disconnect_cleanup`/`clear_stale_session`
+therefore run `net stop GPConnect` + `net start GPConnect`
+(`restart_gpconnect_service`), which makes the service run its own VPN-task
+cancel path and restores routes/DNS — killing only the child leaves the
+tunnel (and broken internet) behind. gpclient's "Connected to VPN" line
+carries no address, so `tunnel_ip()` fills `TunnelInfo.ip` from `ipconfig
+/all` (prefers adapters named Palo Alto/GlobalProtect/Wintun/PPP/VPN).
+`ksni` (StatusNotifier) does not exist on Windows, so `tray_win.rs`
+implements the tray with `Shell_NotifyIconW` on its own thread + message
+loop; without it `close_to_tray` degrades into killing the app and tearing
+down the VPN. Tray mouse mapping: single left click toggles the window
+(`TrayAction::ToggleWindow`), middle click toggles connect, right click
+opens the menu; `WM_LBUTTONDBLCLK` is ignored so a double click does not
+double-toggle. `set_state` posts `WM_TRAY_WAKE` to the tray thread because
+`GetMessageW` would otherwise sleep through queued `Command::Update`s.
 The `.exe` icon comes from `assets/palisade-icon.ico` embedded via
 `palisade-gui/build.rs` + `windres` (in MinGW's bin on PATH during builds).
 Build with the MSVC target; Git Bash's `/usr/bin/link.exe` shadows the MSVC

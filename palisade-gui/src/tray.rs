@@ -68,6 +68,8 @@ impl TrayState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
+    /// Show the window when hidden, hide it when visible (single click).
+    ToggleWindow,
     Connect,
     Disconnect,
     Quit,

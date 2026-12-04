@@ -11,13 +11,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use slint::ComponentHandle;
-
 use super::{TrayAction, TrayState};
 
 const WM_APP: u32 = 0x8000;
 const WM_TRAYICON: u32 = WM_APP + 1;
-const WM_USER_SHOW: u32 = WM_APP + 2;
+/// Wakes the tray thread's message loop so queued Commands are processed;
+/// GetMessageW would otherwise sleep until the next real window message.
+const WM_TRAY_WAKE: u32 = WM_APP + 2;
 const NIF_ICON: u32 = 0x0002;
 const NIF_MESSAGE: u32 = 0x0001;
 const NIF_TIP: u32 = 0x0004;
@@ -116,19 +116,10 @@ extern "system" {
     fn DestroyMenu(menu: isize) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
     fn GetCurrentThreadId() -> u32;
-    fn SetForegroundWindow(hwnd: isize) -> i32;
 }
-
-/// Weak handle to the Slint window so a tray click can un-hide it. The GUI
-/// also polls `take_actions` on a timer, so this is a best-effort wake-up.
-static GUI_WAKE: Mutex<Option<slint::Weak<crate::AppWindow>>> = Mutex::new(None);
 
 fn push_action(actions: &Mutex<Vec<TrayAction>>, action: TrayAction) {
     actions.lock().unwrap().push(action);
-    let wake = GUI_WAKE.lock().unwrap().clone();
-    if let Some(ui) = wake.and_then(|w| w.upgrade()) {
-        ui.show().unwrap_or_default();
-    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -154,68 +145,86 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: isize, l: isize) ->
     if msg == WM_TRAYICON {
         let event = (l & 0xffff) as u32;
         let ctx = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext);
-        if event == 0x0200 {
-            PostMessageW(hwnd, WM_USER_SHOW, 0, 0);
-        } else if event == 0x0203 {
-            // Shell_NotifyIcon menus need the owner window in the foreground,
-            // otherwise Windows dismisses the popup immediately when the tray
-            // loses focus. The trailing WM_NULL lets the menu receive its
-            // close message before the next click.
-            SetForegroundWindow(hwnd);
-            let mut pt = Point { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            let menu = CreatePopupMenu();
-            let show = wide("Show Palisade");
-            let toggle = wide(&ctx.shared.toggle_label);
-            let quit = wide("Quit");
-            AppendMenuW(
-                menu,
-                MFT_STRING | MFS_ENABLED,
-                ID_SHOW as usize,
-                show.as_ptr(),
-            );
-            AppendMenuW(
-                menu,
-                MFT_STRING | MFS_ENABLED,
-                ID_TOGGLE as usize,
-                toggle.as_ptr(),
-            );
-            AppendMenuW(
-                menu,
-                MFT_STRING | MFS_ENABLED,
-                ID_QUIT as usize,
-                quit.as_ptr(),
-            );
-            let picked = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                ptr::null(),
-            );
-            DestroyMenu(menu);
-            PostMessageW(hwnd, 0x0050, 0, 0); // WM_NULL
-            match picked as u32 {
-                ID_SHOW => {
-                    push_action(&ctx.actions, TrayAction::ShowWindow);
-                }
-                ID_TOGGLE => {
-                    push_action(
-                        &ctx.actions,
-                        if ctx.shared.connected || ctx.shared.busy {
-                            TrayAction::Disconnect
-                        } else {
-                            TrayAction::Connect
-                        },
-                    );
-                }
-                ID_QUIT => {
-                    push_action(&ctx.actions, TrayAction::Quit);
-                }
-                _ => {}
+        match event {
+            // WM_LBUTTONUP: toggle the window (standard single-click tray
+            // behaviour). WM_LBUTTONDBLCLK is ignored: the UP of the first
+            // click already toggled, and toggling again would cancel out.
+            0x0202 => {
+                push_action(&ctx.actions, TrayAction::ToggleWindow);
             }
+            // WM_MBUTTONUP: toggle the tunnel without opening the window.
+            0x0207 => {
+                push_action(
+                    &ctx.actions,
+                    if ctx.shared.connected || ctx.shared.busy {
+                        TrayAction::Disconnect
+                    } else {
+                        TrayAction::Connect
+                    },
+                );
+            }
+            // WM_RBUTTONUP: context menu. Shell_NotifyIcon menus need the
+            // owner window in the foreground, otherwise Windows dismisses the
+            // popup immediately when the tray loses focus. The trailing
+            // WM_NULL lets the menu receive its close message before the
+            // next click.
+            0x0205 => {
+                let mut pt = Point { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let menu = CreatePopupMenu();
+                let show = wide("Show Palisade");
+                let toggle = wide(&ctx.shared.toggle_label);
+                let quit = wide("Quit");
+                AppendMenuW(
+                    menu,
+                    MFT_STRING | MFS_ENABLED,
+                    ID_SHOW as usize,
+                    show.as_ptr(),
+                );
+                AppendMenuW(
+                    menu,
+                    MFT_STRING | MFS_ENABLED,
+                    ID_TOGGLE as usize,
+                    toggle.as_ptr(),
+                );
+                AppendMenuW(
+                    menu,
+                    MFT_STRING | MFS_ENABLED,
+                    ID_QUIT as usize,
+                    quit.as_ptr(),
+                );
+                let picked = TrackPopupMenu(
+                    menu,
+                    TPM_LEFTALIGN | TPM_RETURNCMD,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    ptr::null(),
+                );
+                DestroyMenu(menu);
+                PostMessageW(hwnd, 0x0050, 0, 0); // WM_NULL
+                match picked as u32 {
+                    ID_SHOW => {
+                        push_action(&ctx.actions, TrayAction::ShowWindow);
+                    }
+                    ID_TOGGLE => {
+                        push_action(
+                            &ctx.actions,
+                            if ctx.shared.connected || ctx.shared.busy {
+                                TrayAction::Disconnect
+                            } else {
+                                TrayAction::Connect
+                            },
+                        );
+                    }
+                    ID_QUIT => {
+                        push_action(&ctx.actions, TrayAction::Quit);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
         return 0;
     }
@@ -233,7 +242,7 @@ enum Command {
 
 pub struct TrayHandle {
     actions: Arc<Mutex<Vec<TrayAction>>>,
-    wake: Mutex<Option<slint::Weak<crate::AppWindow>>>,
+    hwnd: isize,
     last_state: Mutex<Option<(TrayState, bool)>>,
     thread_id: u32,
     tx: Sender<Command>,
@@ -257,7 +266,7 @@ impl TrayHandle {
 
         Some(Self {
             actions,
-            wake: Mutex::new(None),
+            hwnd,
             last_state: Mutex::new(None),
             thread_id,
             tx,
@@ -378,6 +387,9 @@ impl TrayHandle {
                 if GetMessageW(&mut msg, 0, 0, 0) <= 0 {
                     break;
                 }
+                if msg.message == WM_TRAY_WAKE {
+                    continue;
+                }
                 if msg.message == WM_QUIT_MESSAGE {
                     break;
                 }
@@ -402,17 +414,26 @@ impl TrayHandle {
         }
         let connected = state.connected;
         let busy = state.busy;
-        let _ = self.tx.send(Command::Update {
-            state,
-            connected,
-            busy,
-        });
+        if self
+            .tx
+            .send(Command::Update {
+                state,
+                connected,
+                busy,
+            })
+            .is_ok()
+        {
+            // The tray thread sleeps in GetMessageW; without this wake-up a
+            // queued update would sit there until the next tray click.
+            unsafe {
+                PostMessageW(self.hwnd, WM_TRAY_WAKE, 0, 0);
+            }
+        }
     }
 
-    pub fn attach(&self, ui: &crate::AppWindow) {
-        let weak = ui.as_weak();
-        *self.wake.lock().unwrap() = Some(weak.clone());
-        *GUI_WAKE.lock().unwrap() = Some(weak);
+    pub fn attach(&self, _ui: &crate::AppWindow) {
+        // Kept for API parity with the Unix tray: actions are pulled by the
+        // GUI's 50 ms poll, so no wake handle is needed here.
     }
 
     pub fn take_actions(&self) -> Vec<TrayAction> {

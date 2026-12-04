@@ -390,6 +390,15 @@ impl Controller {
                     self.ui.show().unwrap_or_default();
                     self.hidden_to_tray = false;
                 }
+                tray::TrayAction::ToggleWindow => {
+                    if self.hidden_to_tray {
+                        self.ui.show().unwrap_or_default();
+                        self.hidden_to_tray = false;
+                    } else {
+                        self.hidden_to_tray = true;
+                        self.ui.hide().unwrap_or_default();
+                    }
+                }
                 tray::TrayAction::Quit => {
                     self.quitting = true;
                     slint::quit_event_loop().unwrap_or_default();
@@ -433,6 +442,7 @@ impl Controller {
                 ),
             };
         self.editing = idx;
+        self.ui.set_editor_is_new(idx.is_none());
         self.ui.set_editor_name(SharedString::from(name.as_str()));
         self.ui.set_editor_host(SharedString::from(host.as_str()));
         self.ui
@@ -582,6 +592,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 tracing::info!("window hidden to tray; the session keeps running");
                 CloseRequestResponse::KeepWindowShown
             } else {
+                // A real close must end the event loop: HideWindow alone would
+                // leave the app running invisibly with the VPN tunnel up.
+                c.quitting = true;
+                slint::quit_event_loop().unwrap_or_default();
                 CloseRequestResponse::HideWindow
             }
         }

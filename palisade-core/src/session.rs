@@ -294,31 +294,72 @@ async fn disconnect_cleanup(portal: &PortalConfig, bin: &PathBuf) {
     if portal.backend != crate::Backend::Gpclient {
         return;
     }
-    let mut cmd = Command::new(bin);
-    cmd.arg("disconnect").kill_on_drop(true);
-    tracing::info!("running {} disconnect", bin.display());
-    // A wrapper that asks for a sudo password would block forever, and this
-    // runs on the worker thread that services every other command.
-    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
-    let output = match output {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::info!("disconnect timed out after 15s; continuing");
-            return;
+    #[cfg(windows)]
+    {
+        // The GP Connect 3.x `gpclient` CLI has no `disconnect` subcommand:
+        // `connect` hands the tunnel to the GPConnect Windows service, which
+        // keeps it up after gpclient.exe exits. Restarting the service runs
+        // its own "VPN task cancelled" shutdown path, which restores routes
+        // and DNS — killing the child alone leaves the tunnel (and broken
+        // internet) behind.
+        let _ = bin;
+        restart_gpconnect_service().await;
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(bin);
+        cmd.arg("disconnect").kill_on_drop(true);
+        tracing::info!("running {} disconnect", bin.display());
+        // A wrapper that asks for a sudo password would block forever, and this
+        // runs on the worker thread that services every other command.
+        let output = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
+        let output = match output {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::info!("disconnect timed out after 15s; continuing");
+                return;
+            }
+        };
+        match output {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let err = String::from_utf8_lossy(&out.stderr);
+                tracing::info!(
+                    "disconnect finished: {:?} {}{}",
+                    out.status,
+                    text.trim(),
+                    err.trim()
+                );
+            }
+            Err(e) => tracing::info!("disconnect failed to run: {e}"),
         }
-    };
-    match output {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let err = String::from_utf8_lossy(&out.stderr);
-            tracing::info!(
-                "disconnect finished: {:?} {}{}",
-                out.status,
-                text.trim(),
-                err.trim()
-            );
+    }
+}
+
+/// Stop and restart the GPConnect Windows service so its VPN task shuts down
+/// through the vendor's own cleanup path (routes and DNS are restored).
+#[cfg(windows)]
+async fn restart_gpconnect_service() {
+    for verb in ["stop", "start"] {
+        let mut cmd = Command::new("net");
+        cmd.arg(verb).arg("GPConnect").kill_on_drop(true);
+        // `net stop` blocks until the service reports stopped; the VPN task
+        // cancellation and route/DNS restore happen inside that window.
+        let r = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await;
+        match r {
+            Ok(Ok(out)) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let err = String::from_utf8_lossy(&out.stderr);
+                tracing::info!(
+                    "net {verb} GPConnect: {:?} {}{}",
+                    out.status,
+                    text.trim(),
+                    err.trim()
+                );
+            }
+            Ok(Err(e)) => tracing::info!("net {verb} GPConnect failed to run: {e}"),
+            Err(_) => tracing::info!("net {verb} GPConnect timed out; continuing"),
         }
-        Err(e) => tracing::info!("disconnect failed to run: {e}"),
     }
 }
 
@@ -328,25 +369,36 @@ async fn disconnect_cleanup(portal: &PortalConfig, bin: &PathBuf) {
 /// makes every later connect fail with "another instance". Called at startup
 /// before the first connect uses `bin`.
 pub async fn clear_stale_session(bin: &std::path::Path) {
-    let mut cmd = Command::new(bin);
-    cmd.arg("disconnect").kill_on_drop(true);
-    // Same reason as `disconnect_cleanup`: never block the worker on a
-    // wrapper that may want a password.
-    let output = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::info!("startup cleanup timed out after 15s; continuing");
-            return;
-        }
-    };
-    match output {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if text.contains("Found process") || text.contains("No VPN connection") {
-                tracing::info!("startup cleanup: {}", text.trim());
+    #[cfg(windows)]
+    {
+        // The tunnel lives in the GPConnect service, not in gpclient.exe, so
+        // a bare `disconnect` argument does not exist. A service restart is
+        // the only way to clear a tunnel left by a crashed GUI.
+        let _ = bin;
+        restart_gpconnect_service().await;
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(bin);
+        cmd.arg("disconnect").kill_on_drop(true);
+        // Same reason as `disconnect_cleanup`: never block the worker on a
+        // wrapper that may want a password.
+        let output = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::info!("startup cleanup timed out after 15s; continuing");
+                return;
             }
+        };
+        match output {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text.contains("Found process") || text.contains("No VPN connection") {
+                    tracing::info!("startup cleanup: {}", text.trim());
+                }
+            }
+            Err(e) => tracing::info!("startup cleanup skipped: {e}"),
         }
-        Err(e) => tracing::info!("startup cleanup skipped: {e}"),
     }
 }
 
@@ -543,7 +595,21 @@ fn process_line(
         p.connected = true;
         p.info.ip = ip;
         p.info.gateway = portal.to_string();
-        let _ = events.send(ConnEvent::State(ConnState::Connected(p.info.clone())));
+        let info = p.info.clone();
+        let _ = events.send(ConnEvent::State(ConnState::Connected(info.clone())));
+        if info.ip.is_empty() {
+            // gpclient does not print the tunnel address on its "Connected"
+            // line; ask the OS for the VPN interface address instead and
+            // re-emit the state once it is known.
+            let events2 = events.clone();
+            std::thread::spawn(move || {
+                if let Some(ip) = tunnel_ip() {
+                    let mut info = info;
+                    info.ip = ip;
+                    let _ = events2.send(ConnEvent::State(ConnState::Connected(info)));
+                }
+            });
+        }
     } else {
         if is_auth_failure(line) {
             p.auth_failed = true;
@@ -601,6 +667,110 @@ fn connected_ip(line: &str) -> Option<String> {
     }
     if line.contains("Connected to VPN") {
         return Some(String::new());
+    }
+    None
+}
+
+/// Best-effort lookup of the VPN tunnel's IPv4 address from the OS.
+///
+/// gpclient reports "Connected to VPN" without an address, so the UI would
+/// otherwise show an empty Tunnel IP field. This shells out to the platform's
+/// interface listing and prefers adapters that look like VPN tunnels.
+#[cfg(windows)]
+fn tunnel_ip() -> Option<String> {
+    let out = std::process::Command::new("ipconfig")
+        .arg("/all")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut section_is_vpn = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            section_is_vpn = false;
+            continue;
+        }
+        let lower = t.to_lowercase();
+        // Adapter headers end with ':' and contain "adapter"/"адаптер"
+        // (Russian Windows).
+        if (lower.contains("adapter") || lower.contains("адаптер")) && t.ends_with(':') {
+            section_is_vpn = [
+                "palo alto",
+                "globalprotect",
+                "gp connect",
+                "gp virtual",
+                "wintun",
+                "ppp",
+                "vpn",
+                "tunnel",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            continue;
+        }
+        if section_is_vpn && lower.contains("ipv4") {
+            // "... . . . . . . . . . . . : 10.1.2.3" / "IPv4-адрес ... : 10.1.2.3"
+            if let Some(candidate) = t.rsplit(':').next() {
+                let ip = candidate.trim();
+                if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn tunnel_ip() -> Option<String> {
+    let out = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut fallback = None;
+    for line in text.lines() {
+        // "3: tun0    inet 10.0.0.5/32 scope global tun0"
+        let mut it = line.split_whitespace();
+        let (_idx, dev, kind, cidr) = (it.next()?, it.next()?, it.next()?, it.next()?);
+        if kind != "inet" {
+            continue;
+        }
+        let ip = cidr.split('/').next()?.to_string();
+        if ["tun", "ppp", "tap", "wg"]
+            .iter()
+            .any(|p| dev.starts_with(p))
+        {
+            return Some(ip);
+        }
+        if fallback.is_none() && ip.parse::<std::net::Ipv4Addr>().is_ok() {
+            fallback = Some(ip);
+        }
+    }
+    fallback
+}
+
+#[cfg(target_os = "macos")]
+fn tunnel_ip() -> Option<String> {
+    let out = std::process::Command::new("ifconfig")
+        .arg("-a")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut in_vpn = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.ends_with(':') && !t.starts_with(' ') {
+            in_vpn = t.starts_with("utun") || t.to_lowercase().contains("ipsec");
+            continue;
+        }
+        if in_vpn && t.starts_with("inet ") {
+            if let Some(ip) = t.split_whitespace().nth(1) {
+                if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
     }
     None
 }
