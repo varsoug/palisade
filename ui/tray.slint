@@ -1,0 +1,55 @@
+// System tray icon. A separate top-level component (SystemTrayIcon has no
+// window); the main window talks to it through these properties/callbacks.
+// The menu is a native platform menu, so it needs no styling.
+export component TrayIcon inherits SystemTrayIcon {
+    /// 0 = idle/running mark, 1 = connected, 2 = error.
+    in property <int> status: 0;
+    in property <bool> dark: false;
+    in property <bool> connected: false;
+    in property <bool> busy: false;
+    /// First, disabled menu line: the human-readable connection state.
+    in property <string> status-label: "Not connected";
+
+    callback show-window();
+    /// Left click on the icon: show the window, or hide it when visible.
+    callback toggle-window();
+    callback toggle-connect();
+    callback quit-app();
+
+    tooltip: root.status-label;
+    icon: root.dark
+        ? (root.status == 1
+            ? @image-url("../assets/tray-connected-dark.png")
+            : root.status == 2
+              ? @image-url("../assets/tray-error-dark.png")
+              : @image-url("../assets/tray-running-dark.png"))
+        : (root.status == 1
+            ? @image-url("../assets/tray-connected.png")
+            : root.status == 2
+              ? @image-url("../assets/tray-error.png")
+              : @image-url("../assets/tray-running.png"));
+
+    // Left click on the icon itself: toggle the main window.
+    clicked => { root.toggle-window(); }
+
+    Menu {
+        MenuItem {
+            title: root.status-label;
+            enabled: false;
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "Show Palisade";
+            activated => { root.show-window(); }
+        }
+        MenuItem {
+            title: root.connected || root.busy ? "Disconnect" : "Connect";
+            activated => { root.toggle-connect(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "Quit";
+            activated => { root.quit-app(); }
+        }
+    }
+}

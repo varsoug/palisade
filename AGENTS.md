@@ -52,16 +52,18 @@ config, and the OS keyring.
     account `portal|username`). Secrets never touch disk.
 - `ui/` — Slint markup: `app.slint` (main window), `dialogs.slint`
   (password/verification/portal-editor/settings panels), `theme.slint`
-  (palette + small widgets). Compiled by `slint-build` in
+  (palette + small widgets), `tray.slint` (SystemTrayIcon component,
+  re-exported from `app.slint`). Compiled by `slint-build` in
   `palisade-gui/build.rs`.
 - `palisade-gui/` — Slint binary (`palisade`): portal list editor, password
   prompt, connect/disconnect, rolling log view, settings, system tray.
   `src/main.rs` holds the `Controller` (all state lives in Rust; Slint only
   renders properties and emits callbacks), `src/bridge.rs` is the pure
-  state→UI mapping (unit-tested), `src/tray.rs` is the Unix StatusNotifier
-  tray and `src/tray_win.rs` the Windows `Shell_NotifyIconW` tray.
-  `src/autostart.rs` is XDG-only (Linux); `src/single_instance.rs` guards
-  against a second instance.
+  state→UI mapping (unit-tested, includes `tray_state`), and the tray is the
+  `TrayIcon` Slint component (`ui/tray.slint`): `SystemTrayIcon` maps to
+  `Shell_NotifyIcon` on Windows and StatusNotifierItem on Linux — no
+  hand-rolled tray code. `src/autostart.rs` is XDG-only (Linux);
+  `src/single_instance.rs` guards against a second instance.
 - `flake.nix`, `module.nix`, `shell.nix`, `nix/` — NixOS-first packaging:
   `nix/package.nix` (buildRustPackage + wrapProgram: openconnect on PATH,
   GL/Wayland/X11 runtime libs), `module.nix` (NixOS module:
@@ -158,14 +160,13 @@ cancel path and restores routes/DNS — killing only the child leaves the
 tunnel (and broken internet) behind. gpclient's "Connected to VPN" line
 carries no address, so `tunnel_ip()` fills `TunnelInfo.ip` from `ipconfig
 /all` (prefers adapters named Palo Alto/GlobalProtect/Wintun/PPP/VPN).
-`ksni` (StatusNotifier) does not exist on Windows, so `tray_win.rs`
-implements the tray with `Shell_NotifyIconW` on its own thread + message
-loop; without it `close_to_tray` degrades into killing the app and tearing
-down the VPN. Tray mouse mapping: single left click toggles the window
-(`TrayAction::ToggleWindow`), middle click toggles connect, right click
-opens the menu; `WM_LBUTTONDBLCLK` is ignored so a double click does not
-double-toggle. `set_state` posts `WM_TRAY_WAKE` to the tray thread because
-`GetMessageW` would otherwise sleep through queued `Command::Update`s.
+The tray is Slint's `SystemTrayIcon` (`ui/tray.slint`): native
+`Shell_NotifyIcon` on Windows, StatusNotifierItem on Linux/*BSD, NSStatusItem
+on macOS. Left click toggles the main window; the menu offers Show /
+Connect-Disconnect / Quit. Without a tray `close_to_tray` degrades into
+killing the app and tearing down the VPN. State is pushed from
+`Controller::update_tray` on the 50 ms tick, deduplicated via `last_tray` so
+the icon image is not re-decoded every frame.
 The `.exe` icon comes from `assets/palisade-icon.ico` embedded via
 `palisade-gui/build.rs` + `windres` (in MinGW's bin on PATH during builds).
 Build with the MSVC target; Git Bash's `/usr/bin/link.exe` shadows the MSVC

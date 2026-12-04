@@ -36,6 +36,55 @@ pub fn status_for(state: &ConnState) -> (String, String, u32) {
     }
 }
 
+/// What the tray icon/menu should show for a connection state.
+/// `status` matches `ui/tray.slint`: 0 idle, 1 connected, 2 error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayInfo {
+    pub label: String,
+    pub connected: bool,
+    pub busy: bool,
+    pub status: i32,
+}
+
+pub fn tray_state(state: &ConnState) -> TrayInfo {
+    match state {
+        ConnState::Disconnected => TrayInfo {
+            label: "Not connected".into(),
+            connected: false,
+            busy: false,
+            status: 0,
+        },
+        ConnState::Authenticating => TrayInfo {
+            label: "Authenticating…".into(),
+            connected: false,
+            busy: true,
+            status: 0,
+        },
+        ConnState::Connecting => TrayInfo {
+            label: "Connecting…".into(),
+            connected: false,
+            busy: true,
+            status: 0,
+        },
+        ConnState::Connected(info) => TrayInfo {
+            label: if info.ip.is_empty() {
+                format!("Connected to {}", info.gateway)
+            } else {
+                format!("Connected to {} ({})", info.gateway, info.ip)
+            },
+            connected: true,
+            busy: false,
+            status: 1,
+        },
+        ConnState::Error(e) => TrayInfo {
+            label: format!("Error: {e}"),
+            connected: false,
+            busy: false,
+            status: 2,
+        },
+    }
+}
+
 /// Strip CSI and OSC escape sequences and trailing whitespace from a log line.
 pub fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());

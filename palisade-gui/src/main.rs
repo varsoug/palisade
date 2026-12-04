@@ -3,7 +3,6 @@ mod bridge;
 #[cfg(unix)]
 mod privilege;
 mod single_instance;
-mod tray;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -21,6 +20,7 @@ slint::include_modules!();
 
 use bridge::{
     close_hides_to_tray, credential_valid, portal_valid, prompt_hint, status_for, strip_ansi,
+    tray_state,
 };
 
 const MAX_LOG_LINES: usize = 500;
@@ -38,7 +38,10 @@ struct Controller {
     password_portal: Option<usize>,
     editing: Option<usize>,
     notice: Option<String>,
-    tray: Option<tray::TrayHandle>,
+    tray: Option<TrayIcon>,
+    /// Last values pushed to the tray; avoids re-setting (and re-decoding
+    /// the icon image) every 50 ms tick.
+    last_tray: Option<(i32, String, bool, bool, bool)>,
     hidden_to_tray: bool,
     quitting: bool,
 }
@@ -64,7 +67,8 @@ impl Controller {
             password_portal: None,
             editing: None,
             notice: None,
-            tray: tray::TrayHandle::start(),
+            tray: None,
+            last_tray: None,
             hidden_to_tray: false,
             quitting: false,
         };
@@ -72,9 +76,6 @@ impl Controller {
         c.refresh_status();
         c.refresh_settings();
         c.apply_theme();
-        if let Some(tray) = c.tray.as_ref() {
-            tray.attach(&c.ui);
-        }
         if c.config.settings.connect_at_startup {
             c.start_connect();
         }
@@ -380,45 +381,30 @@ impl Controller {
         self.refresh_log();
     }
 
-    fn handle_tray(&mut self) {
+    /// Push the current connection state into the Slint tray component.
+    /// The tray's menu/click callbacks are wired once in `main`; this only
+    /// mirrors state (deduplicated so the icon image is not re-decoded every
+    /// tick).
+    fn update_tray(&mut self) {
         let Some(tray) = &self.tray else { return };
+        let info = tray_state(&self.state);
         let dark = matches!(self.config.settings.theme, Theme::Dark);
-        tray.set_state(tray::TrayState::from_conn(&self.state), dark);
-        for action in tray.take_actions() {
-            match action {
-                tray::TrayAction::ShowWindow => {
-                    self.ui.show().unwrap_or_default();
-                    self.hidden_to_tray = false;
-                }
-                tray::TrayAction::ToggleWindow => {
-                    if self.hidden_to_tray {
-                        self.ui.show().unwrap_or_default();
-                        self.hidden_to_tray = false;
-                    } else {
-                        self.hidden_to_tray = true;
-                        self.ui.hide().unwrap_or_default();
-                    }
-                }
-                tray::TrayAction::Quit => {
-                    self.quitting = true;
-                    slint::quit_event_loop().unwrap_or_default();
-                }
-                tray::TrayAction::Connect => {
-                    let busy = matches!(
-                        self.state,
-                        ConnState::Authenticating | ConnState::Connecting | ConnState::Connected(_)
-                    );
-                    if !busy {
-                        self.start_connect();
-                    }
-                    self.ui.show().unwrap_or_default();
-                    self.hidden_to_tray = false;
-                }
-                tray::TrayAction::Disconnect => {
-                    self.session.disconnect();
-                }
-            }
+        let key = (
+            info.status,
+            info.label.clone(),
+            info.connected,
+            info.busy,
+            dark,
+        );
+        if self.last_tray.as_ref() == Some(&key) {
+            return;
         }
+        self.last_tray = Some(key);
+        tray.set_status(info.status);
+        tray.set_status_label(info.label.into());
+        tray.set_connected(info.connected);
+        tray.set_busy(info.busy);
+        tray.set_dark(dark);
     }
 
     fn open_editor(&mut self, idx: Option<usize>) {
@@ -575,6 +561,59 @@ fn main() -> Result<(), slint::PlatformError> {
         event_rx,
     )));
 
+    // System tray: a separate Slint component (no window of its own) backed
+    // by the platform notification area. Its menu/click callbacks drive the
+    // same Controller paths the in-window buttons use.
+    let tray = TrayIcon::new()?;
+    {
+        let c = controller.clone();
+        tray.on_toggle_window(move || {
+            let mut c = c.borrow_mut();
+            if c.hidden_to_tray {
+                c.ui.show().unwrap_or_default();
+                c.hidden_to_tray = false;
+            } else {
+                c.hidden_to_tray = true;
+                c.ui.hide().unwrap_or_default();
+            }
+        });
+    }
+    {
+        let c = controller.clone();
+        tray.on_show_window(move || {
+            let mut c = c.borrow_mut();
+            c.ui.show().unwrap_or_default();
+            c.hidden_to_tray = false;
+        });
+    }
+    {
+        let c = controller.clone();
+        tray.on_toggle_connect(move || {
+            let mut c = c.borrow_mut();
+            let busy = matches!(
+                c.state,
+                ConnState::Authenticating | ConnState::Connecting | ConnState::Connected(_)
+            );
+            if busy {
+                c.session.disconnect();
+            } else {
+                c.start_connect();
+                c.ui.show().unwrap_or_default();
+                c.hidden_to_tray = false;
+            }
+        });
+    }
+    {
+        let c = controller.clone();
+        tray.on_quit_app(move || {
+            let mut c = c.borrow_mut();
+            c.quitting = true;
+            slint::quit_event_loop().unwrap_or_default();
+        });
+    }
+    controller.borrow_mut().tray = Some(tray.clone_strong());
+    tray.show()?;
+
     // Slint's winit backend calls this when the window manager asks to close
     // the window (title-bar X, Alt+F4, etc.). Hiding the last window from the
     // callback would quit the Slint event loop, so arm `hidden_to_tray` and let
@@ -609,7 +648,7 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let mut c = pump.borrow_mut();
             c.drain_events();
-            c.handle_tray();
+            c.update_tray();
             if c.hidden_to_tray && !c.quitting {
                 c.ui.hide().unwrap_or_default();
             }

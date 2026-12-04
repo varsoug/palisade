@@ -1,6 +1,7 @@
 import { Button, CheckBox, LineEdit, TextEdit } from "std-widgets.slint";
 import { AppPalette, StatusDot, PrimaryButton, SmallButton, FieldLabel, SectionTitle } from "theme.slint";
 import { SettingsDialog, PasswordDialog, VerificationDialog, PortalEditorDialog } from "dialogs.slint";
+import { TrayIcon } from "tray.slint";
 
 component StatusCard inherits Rectangle {
     in-out property <color> dot-color: AppPalette.gray;
@@ -346,3 +347,4 @@ export component AppWindow inherits Window {
 }
 
 export { AppPalette }
+export { TrayIcon }
