@@ -654,11 +654,15 @@ fn update_details(line: &str, info: &mut TunnelInfo) -> bool {
 
 /// Recognise a successful tunnel from either backend's wording.
 ///
-/// openconnect: `Connected as 10.1.2.3, using SSL`
+/// openconnect: `Connected as 10.1.2.3, using SSL` (8.x) or
+///              `Configured as 10.1.2.3, with SSL connected and ESP in progress` (9.x)
 /// gpclient:    `Connected to VPN, pipe_fd: 14` (no address on that line, so
 ///              the tunnel IP is left empty rather than making the state wait)
 fn connected_ip(line: &str) -> Option<String> {
-    if let Some(rest) = line.split("Connected as").nth(1) {
+    if let Some(rest) = ["Connected as", "Configured as"]
+        .iter()
+        .find_map(|p| line.split(p).nth(1))
+    {
         let ip = rest.split(',').next().unwrap_or("").trim().to_string();
         return Some(ip);
     }
@@ -1167,6 +1171,10 @@ mod tests {
     #[test]
     fn connected_detection_covers_both_backends() {
         // openconnect wording, address present.
+        assert_eq!(
+            connected_ip("Configured as 10.1.2.3, with SSL connected and ESP in progress"),
+            Some("10.1.2.3".into())
+        );
         assert_eq!(
             connected_ip("Connected as 10.1.2.3, using SSL"),
             Some("10.1.2.3".to_string())
