@@ -351,7 +351,11 @@ pub async fn clear_stale_session(bin: &std::path::Path) {
 }
 
 /// Build the openconnect/gpclient command line, portal argument included.
-fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
+fn build_command(
+    portal: &PortalConfig,
+    bin: &PathBuf,
+    settings: &crate::Settings,
+) -> io::Result<Command> {
     if portal.auth == crate::AuthMode::Password && portal.username.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -400,12 +404,17 @@ fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
             //
             // `--os` takes the full name here (Linux|Windows|Mac), unlike
             // openconnect's `--os=win`.
+            if settings.gpclient_ignore_tls_errors {
+                cmd.arg("--ignore-tls-errors");
+            }
             cmd.arg("connect")
                 .arg(&portal.portal)
                 .arg("--os=Windows")
                 .arg("--user")
-                .arg(&portal.username)
-                .arg("--hip");
+                .arg(&portal.username);
+            if settings.gpclient_hip {
+                cmd.arg("--hip");
+            }
             if portal.auth == crate::AuthMode::Saml {
                 // Without this gpclient opens its own embedded webview, which
                 // a CLI-spawned process cannot show or drive. `--browser`
@@ -429,7 +438,7 @@ fn spawn_openconnect(
     use nix::pty::openpty;
     use std::os::unix::io::OwnedFd;
 
-    let mut cmd = build_command(portal, bin)?;
+    let mut cmd = build_command(portal, bin, &crate::AppConfig::load().settings)?;
 
     // OpenConnect answers follow-up prompts (OTP challenge) only when its
     // stdin is a TTY, so run it on a PTY and service prompts ourselves via
@@ -469,7 +478,7 @@ fn spawn_openconnect(
     password: Option<&str>,
     bin: &PathBuf,
 ) -> io::Result<(Child, Option<InputHandle>)> {
-    let mut cmd = build_command(portal, bin)?;
+    let mut cmd = build_command(portal, bin, &crate::AppConfig::load().settings)?;
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -480,12 +489,22 @@ fn spawn_openconnect(
                 "password auth requires a password",
             ));
         }
-        cmd.arg("--passwd-on-stdin").arg("--non-inter");
-    } else {
+        match portal.backend {
+            crate::Backend::Openconnect => {
+                cmd.arg("--passwd-on-stdin").arg("--non-inter");
+            }
+            crate::Backend::Gpclient => {
+                cmd.arg("--passwd-on-stdin");
+            }
+        }
+    } else if portal.backend == crate::Backend::Openconnect {
         cmd.arg("--non-inter");
     }
     let mut child = cmd.spawn()?;
-    Ok((child, child.stdin.take()))
+    // Leave stdin on the child: pump_output takes it and writes the password
+    // there, so the handle stays available for the whole session.
+    let stdin = child.stdin.take();
+    Ok((child, stdin))
 }
 
 #[cfg(target_os = "windows")]
@@ -508,6 +527,9 @@ struct Progress {
     /// The attempt found a tunnel started by an earlier run instead of
     /// establishing its own. Not a connect: it must not trigger reconnect.
     stale_session: bool,
+    /// Credentials were rejected by the portal. Reconnecting in a tight loop
+    /// would just reproduce the same failure, so finish with an error instead.
+    auth_failed: bool,
     info: TunnelInfo,
     stage: String,
     last_line: String,
@@ -533,6 +555,7 @@ fn process_line(
         let _ = events.send(ConnEvent::State(ConnState::Connected(p.info.clone())));
     } else {
         if is_auth_failure(line) {
+            p.auth_failed = true;
             let _ = events.send(ConnEvent::State(ConnState::Error(
                 "authentication failed".into(),
             )));
@@ -569,6 +592,7 @@ fn process_line(
 /// OpenConnect prints "Enter login credentials" whenever it starts a fresh
 /// authentication dialog — including after a retry, when the password field is
 /// asked for again rather than a one-time code.
+#[cfg_attr(windows, allow(dead_code))]
 fn is_login_prompt(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     l.contains("enter login credentials") || l.contains("enter your username")
@@ -670,6 +694,8 @@ fn is_auth_failure(line: &str) -> bool {
         "bad credentials",
         "401",
         "authfailed",
+        "auth-failed",
+        "status=512",
     ]
     .iter()
     .any(|p| l.contains(p))
@@ -688,17 +714,28 @@ async fn finish_child(
     input_slot: InputSlot,
 ) {
     let status = child.wait().await.ok();
-    let (connected, stale) = {
+    let (connected, stale, auth_failed) = {
         let p = progress.lock().unwrap();
-        (p.connected, p.stale_session)
+        (p.connected, p.stale_session, p.auth_failed)
     };
     *input_slot.lock().unwrap() = None;
-    tracing::info!("openconnect exited: {status:?}, connected={connected}, stale={stale}");
+    tracing::info!("openconnect exited: {status:?}, connected={connected}, stale={stale}, auth_failed={auth_failed}");
 
     if stale {
         // "Another instance is already running": our child exits immediately
         // and the tunnel belongs to someone else. Reconnecting would only
         // reproduce the same exit forever, so leave the reported state alone.
+        return;
+    }
+
+    // Credentials were rejected before a tunnel came up: show the error and
+    // stop. Retrying at this point only re-prompts the portal and looks like
+    // a hung login. A failure line followed by a successful connect (e.g. a
+    // rejected cookie, then a password login) must still allow reconnect.
+    if auth_failed && !connected {
+        let msg = "authentication failed: check username/password in the portal settings";
+        *state.lock().unwrap() = ConnState::Error(msg.into());
+        let _ = events.send(ConnEvent::State(ConnState::Error(msg.into())));
         return;
     }
 
@@ -778,6 +815,7 @@ async fn pump_output(
         stage: String::new(),
         last_line: String::new(),
         stale_session: false,
+        auth_failed: false,
         challenge_sent: false,
     }));
 
@@ -893,16 +931,18 @@ async fn pump_output(
 ) {
     use tokio::io::AsyncWriteExt;
 
-    // Password via --passwd-on-stdin, then keep stdin open.
+    // On Windows stdin is a pipe (not a PTY). The handle was taken in
+    // spawn_openconnect and stored in input_slot; take it back to write the
+    // password, then return it for any follow-up prompts.
     if portal.auth == crate::AuthMode::Password {
-        if let Some(mut input) = child.stdin.take() {
-            if let Some(pw) = &password {
-                let _ = input.write_all(pw.as_bytes()).await;
-                let _ = input.write_all(b"\n").await;
-                let _ = input.flush().await;
-            }
-            *input_slot.lock().unwrap() = Some(input);
+        let mut handle = input_slot.lock().unwrap().take();
+        if let (Some(input), Some(pw)) = (handle.as_mut(), password.as_deref()) {
+            let _ = input.write_all(pw.as_bytes()).await;
+            let _ = input.write_all(b"\n").await;
+            let _ = input.flush().await;
+            tracing::info!("password written to gpclient stdin");
         }
+        *input_slot.lock().unwrap() = handle;
     }
 
     let progress = Arc::new(Mutex::new(Progress {
@@ -911,6 +951,7 @@ async fn pump_output(
         stage: String::new(),
         last_line: String::new(),
         stale_session: false,
+        auth_failed: false,
         challenge_sent: false,
     }));
 
@@ -918,7 +959,19 @@ async fn pump_output(
     let stderr = child.stderr.take();
     let stdout = child.stdout.take();
     let mut handles = Vec::new();
-    for s in [stderr, stdout].into_iter().flatten() {
+    if let Some(s) = stdout {
+        let (events, progress) = (events.clone(), Arc::clone(&progress));
+        let portal_name = portal.portal.clone();
+        handles.push(tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::info!("openconnect: {line}");
+                let _ = events.send(ConnEvent::Log(line.clone()));
+                process_line(&line, &events, &progress, &portal_name);
+            }
+        }));
+    }
+    if let Some(s) = stderr {
         let (events, progress) = (events.clone(), Arc::clone(&progress));
         let portal_name = portal.portal.clone();
         handles.push(tokio::spawn(async move {
@@ -948,6 +1001,9 @@ mod tests {
         assert!(is_auth_failure("Authentication failure; please try again"));
         assert!(is_auth_failure("Login failed"));
         assert!(is_auth_failure("HTTP 401"));
+        assert!(is_auth_failure(
+            "GP response error: reason=auth-failed, status=512"
+        ));
         assert!(!is_auth_failure("Connected as 10.0.0.1, using SSL"));
     }
 
@@ -1000,18 +1056,29 @@ mod tests {
     #[test]
     fn gpclient_argv_is_a_connect_invocation() {
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let cmd = build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap();
+        let cmd = build_command(
+            &p,
+            &PathBuf::from("/bin/gpclient"),
+            &crate::Settings::default(),
+        )
+        .unwrap();
         assert_eq!(
             args_of(&cmd),
-            [
-                "connect",
-                "vpn.etsp.ru",
-                "--os=Windows",
-                "--user",
-                "alice",
-                "--hip"
-            ]
+            ["connect", "vpn.etsp.ru", "--os=Windows", "--user", "alice",]
         );
+    }
+
+    #[test]
+    fn gpclient_tls_and_hip_follow_settings() {
+        let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
+        let settings = crate::Settings {
+            gpclient_ignore_tls_errors: true,
+            gpclient_hip: true,
+            ..crate::Settings::default()
+        };
+        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient"), &settings).unwrap());
+        assert_eq!(args[0], "--ignore-tls-errors");
+        assert!(args.contains(&"--hip".to_string()));
     }
 
     #[test]
@@ -1022,6 +1089,7 @@ mod tests {
             &build_command(
                 &portal(crate::Backend::Openconnect, crate::AuthMode::Password),
                 &PathBuf::from("/bin/openconnect"),
+                &crate::Settings::default(),
             )
             .unwrap(),
         );
@@ -1032,6 +1100,7 @@ mod tests {
             &build_command(
                 &portal(crate::Backend::Gpclient, crate::AuthMode::Password),
                 &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
             )
             .unwrap(),
         );
@@ -1044,7 +1113,14 @@ mod tests {
         // The password travels over the PTY; a secret in argv is readable by
         // any local user via ps or /proc/<pid>/cmdline.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         for forbidden in ["--passwd-on-stdin", "--password", "-p"] {
             assert!(
                 !args.iter().any(|a| a == forbidden),
@@ -1101,7 +1177,14 @@ mod tests {
         // The HIP/CSD wrapper and the external-browser hook are openconnect
         // features; gpclient handles both itself and would reject the flags.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(!args.iter().any(|a| a.starts_with("--csd-wrapper")));
         assert!(!args.iter().any(|a| a.starts_with("--external-browser")));
         assert!(!args.iter().any(|a| a == "--protocol=gp"));
@@ -1112,19 +1195,40 @@ mod tests {
         // The embedded webview cannot be driven from a spawned child, so SAML
         // must be delegated to the desktop browser.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(args.contains(&"--browser".to_string()));
 
         // Password auth must not carry it.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(!args.contains(&"--browser".to_string()));
     }
 
     #[test]
     fn openconnect_argv_keeps_gp_flags_and_portal_last() {
         let p = portal(crate::Backend::Openconnect, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/openconnect")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/openconnect"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert_eq!(args[0], "--protocol=gp");
         assert!(args.contains(&"--os=win".to_string()));
         assert!(args.iter().any(|a| a.starts_with("--external-browser")));
@@ -1135,7 +1239,12 @@ mod tests {
     fn password_auth_requires_a_username() {
         let mut p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
         p.username.clear();
-        assert!(build_command(&p, &PathBuf::from("/bin/gpclient")).is_err());
+        assert!(build_command(
+            &p,
+            &PathBuf::from("/bin/gpclient"),
+            &crate::Settings::default()
+        )
+        .is_err());
     }
 
     #[test]
