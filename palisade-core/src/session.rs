@@ -1307,6 +1307,12 @@ mod tests {
             &mut info
         ));
         assert_eq!(info.transport, "SSL (HTTPS)");
+        let mut v9 = TunnelInfo::default();
+        assert!(update_details(
+            "Configured as 172.16.24.203, with SSL connected and ESP in progress",
+            &mut v9
+        ));
+        assert_eq!(v9.transport, "SSL (HTTPS)");
         assert!(update_details(
             "ESP session established with server",
             &mut info
