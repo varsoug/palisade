@@ -78,6 +78,15 @@ pub struct GpConnect {
     tab: Option<Tab>,
     /// "Connect at login" fires once per process.
     startup_connect_done: bool,
+    /// When the current tunnel came up (reset on every reconnect).
+    connected_since: Option<std::time::Instant>,
+    /// Automatic reconnects since the user pressed Connect.
+    reconnects: u32,
+    had_connection: bool,
+    /// OS view of the tunnel, refreshed every few seconds while connected.
+    net: Option<palisade_core::NetInfo>,
+    net_probe: Option<std::sync::mpsc::Receiver<Option<palisade_core::NetInfo>>>,
+    net_probed_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +168,12 @@ impl GpConnect {
             quitting: false,
             tab: None,
             startup_connect_done: false,
+            connected_since: None,
+            reconnects: 0,
+            had_connection: false,
+            net: None,
+            net_probe: None,
+            net_probed_at: None,
         }
     }
 
@@ -272,11 +287,184 @@ impl GpConnect {
         }
     }
 
+    /// Collect a finished probe and start the next one every 5 s while
+    /// connected. The probe blocks (PowerShell on Windows), so it runs on a
+    /// short-lived thread.
+    fn poll_net_info(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        use std::time::{Duration, Instant};
+        if let Some(rx) = &self.net_probe {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.net_probe = None;
+                    if matches!(self.state, ConnState::Connected(_)) {
+                        self.net = info;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.net_probe = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let ConnState::Connected(info) = &self.state else {
+            return;
+        };
+        if self.hidden_to_tray {
+            return;
+        }
+        // Keeps the "connected for" counter ticking.
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let fresh = self
+            .net_probed_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if self.net_probe.is_some() || fresh {
+            return;
+        }
+        self.net_probed_at = Some(Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ip, gateway_ip) = (info.ip.clone(), info.gateway_ip.clone());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(palisade_core::netinfo::probe(&ip, &gateway_ip));
+            ctx.request_repaint();
+        });
+        self.net_probe = Some(rx);
+    }
+
+    fn connection_details(&self, ui: &mut egui::Ui, info: &palisade_core::TunnelInfo) {
+        let rows = self.detail_rows(info);
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("Connection details")
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("connection_details")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (key, value) in &rows {
+                            ui.label(egui::RichText::new(*key).weak());
+                            ui.add(egui::Label::new(value.as_str()).wrap());
+                            ui.end_row();
+                        }
+                    });
+                if ui
+                    .button("Copy")
+                    .on_hover_text("Copy these details as text")
+                    .clicked()
+                {
+                    let text: Vec<String> = rows.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                    ui.ctx().copy_text(text.join("\n"));
+                }
+            });
+    }
+
+    fn detail_rows(&self, info: &palisade_core::TunnelInfo) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        let mut push = |key: &'static str, value: String| {
+            if !value.is_empty() {
+                rows.push((key, value));
+            }
+        };
+        let net = self.net.as_ref();
+        if let Some(n) = net {
+            let routes = n.vpn_routes();
+            if n.full_tunnel() {
+                push("Mode", "Full tunnel (all traffic)".into());
+            } else {
+                push("Mode", format!("Split tunnel ({} routes)", routes.len()));
+                push("Routes", routes.join(", "));
+            }
+        }
+        push("Portal", info.gateway.clone());
+        push("Gateway", info.gateway_ip.clone());
+        push("Transport", info.transport.clone());
+        push(
+            "Tunnel IP",
+            match net {
+                Some(n) if !n.ip.is_empty() => {
+                    // Keep the IPv6 half of a dual-stack "v4 + v6" address.
+                    let v6 = info.ip.split_once(" + ").map_or("", |(_, v6)| v6);
+                    let sep = if v6.is_empty() { "" } else { " + " };
+                    format!("{}/{}{sep}{v6}", n.ip, n.prefix)
+                }
+                _ => info.ip.clone(),
+            },
+        );
+        if let Some(n) = net {
+            push(
+                "Interface",
+                match n.mtu {
+                    0 => n.interface.clone(),
+                    mtu => format!("{} (MTU {mtu})", n.interface),
+                },
+            );
+            if !n.local_ip.is_empty() {
+                push(
+                    "Local IP",
+                    format!("{} via {}", n.local_ip, n.local_interface),
+                );
+            }
+            push("DNS", n.dns.join(", "));
+            push("DNS suffix", n.dns_suffix.clone());
+            for (route, local) in n.subnet_conflicts() {
+                push(
+                    "Subnet conflict",
+                    format!(
+                        "{route} overlaps {} on {}: one of them is unreachable",
+                        local.cidr, local.interface
+                    ),
+                );
+            }
+            if n.has_wsl() {
+                push(
+                    "WSL",
+                    "If the VPN is unreachable from WSL2, set networkingMode=mirrored \
+                     and dnsTunneling=true in %UserProfile%\\.wslconfig"
+                        .into(),
+                );
+            }
+        }
+        if let Some(since) = self.connected_since {
+            push("Connected for", fmt_duration(since.elapsed()));
+        }
+        if let Some(n) = net.filter(|n| n.rx_bytes > 0 || n.tx_bytes > 0) {
+            push(
+                "Traffic",
+                format!("↓ {}  ↑ {}", fmt_bytes(n.rx_bytes), fmt_bytes(n.tx_bytes)),
+            );
+        }
+        if self.reconnects > 0 {
+            push("Reconnects", self.reconnects.to_string());
+        }
+        match info.hip {
+            Some(true) => push("HIP report", "Submitted".into()),
+            Some(false) => push("HIP report", "Failed".into()),
+            None => {}
+        }
+        rows
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 ConnEvent::State(s) => {
                     self.stage = None;
+                    let was_connected = matches!(self.state, ConnState::Connected(_));
+                    match &s {
+                        ConnState::Connected(_) if was_connected => {}
+                        ConnState::Connected(_) => {
+                            if self.had_connection {
+                                self.reconnects += 1;
+                            }
+                            self.had_connection = true;
+                            self.connected_since = Some(std::time::Instant::now());
+                            self.net_probed_at = None;
+                        }
+                        _ => {
+                            self.connected_since = None;
+                            self.net = None;
+                        }
+                    }
                     self.state = s;
                 }
                 ConnEvent::Stage(s) => self.stage = Some(s),
@@ -307,6 +495,8 @@ impl GpConnect {
         let Some(portal) = self.config.portals.get(idx).cloned() else {
             return;
         };
+        self.reconnects = 0;
+        self.had_connection = false;
         self.config.last_portal = Some(idx);
         let _ = self.config.save();
 
@@ -348,6 +538,7 @@ impl eframe::App for GpConnect {
             tray.attach(ctx.clone());
         }
         self.drain_events();
+        self.poll_net_info(ctx);
         self.maybe_connect_at_startup();
         // Apply the theme first: the tray reads dark_mode from ctx.style().
         self.apply_theme(ctx);
@@ -476,6 +667,9 @@ impl eframe::App for GpConnect {
                         ui.colored_label(sub_color, subline);
                     });
                 });
+            if let ConnState::Connected(info) = &self.state {
+                self.connection_details(ui, info);
+            }
             ui.add_space(8.0);
             if let Some(stage) = &self.stage {
                 ui.label(stage);
@@ -892,6 +1086,30 @@ impl GpConnect {
         if !open {
             self.editor = None;
         }
+    }
+}
+
+fn fmt_duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}h {:02}m {:02}s", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}m {:02}s", s / 60, s % 60)
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 

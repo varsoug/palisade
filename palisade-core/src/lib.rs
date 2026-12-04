@@ -4,9 +4,11 @@
 //! Secrets (VPN passwords) live only in the OS keyring, never on disk.
 
 mod config;
+pub mod netinfo;
 mod session;
 
 pub use config::{AppConfig, AuthMode, Backend, PortalConfig, Settings, Theme};
+pub use netinfo::NetInfo;
 pub use session::{
     ConnEvent, ConnState, Session, TunnelInfo, DEFAULT_GPCLIENT_BIN, DEFAULT_OPENCONNECT_BIN,
 };
