@@ -131,6 +131,7 @@ pub fn probe(tunnel_ip: &str, gateway_ip: &str) -> Option<NetInfo> {
 #[cfg(windows)]
 const PS_PROBE: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $a = $null
 if ($env:PALISADE_TUNNEL_IP) {
   $a = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $env:PALISADE_TUNNEL_IP | Select-Object -First 1
