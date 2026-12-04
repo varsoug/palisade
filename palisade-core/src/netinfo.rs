@@ -125,6 +125,8 @@ fn mask(prefix: u8) -> u32 {
 /// path to `gateway_ip` (may be empty). Blocking, a few hundred ms on
 /// Windows: call it off the UI thread.
 pub fn probe(tunnel_ip: &str, gateway_ip: &str) -> Option<NetInfo> {
+    // Dual-stack tunnels report "10.1.2.3 + 2001:db8::1".
+    let tunnel_ip = tunnel_ip.split(" + ").next().unwrap_or("").trim();
     probe_os(tunnel_ip, gateway_ip)
 }
 
