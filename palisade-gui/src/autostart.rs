@@ -65,14 +65,25 @@ fn entry_path() -> Option<PathBuf> {
 #[cfg(windows)]
 mod windows {
     use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE: &str = "Palisade";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    /// Full path: Palisade runs elevated, and a bare `reg` is looked up in
+    /// the exe's own (possibly user-writable) directory first.
+    fn reg_exe() -> PathBuf {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("reg.exe")
+    }
+
     fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
-        Command::new("reg")
+        Command::new(reg_exe())
             .args(args)
             .stdin(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
