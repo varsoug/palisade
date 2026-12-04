@@ -53,7 +53,8 @@ config, and the OS keyring.
     account `portal|username`). Secrets never touch disk.
 - `palisade-gui/` — egui binary (`palisade`): portal list editor, password
   prompt window, connect/disconnect, rolling log view, settings.
-  `src/app.rs` holds all UI code.
+  `src/app.rs` holds all UI code. It is being replaced by a Slint UI; the
+  plan, mockups and required deviations are in README → "Roadmap: Slint UI".
 - `flake.nix`, `module.nix`, `shell.nix`, `nix/` — NixOS-first packaging:
   `nix/package.nix` (buildRustPackage + wrapProgram: openconnect on PATH,
   GL/Wayland/X11 runtime libs), `module.nix` (NixOS module:
@@ -93,6 +94,9 @@ real VPN connectivity is verified manually against a portal). On this host,
 the rustup binary does NOT run (NixOS); use the dev shell.
 
 ## Conventions and cautions
+
+- Update the docs (README, AGENTS.md) in the same PR as the change they
+  describe.
 
 - Keep the GUI dependency-light: no webview, no heavy widget frameworks. egui
   is used with `default-features = false` and only `glow` + `x11`/`wayland`.
