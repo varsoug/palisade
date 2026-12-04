@@ -40,6 +40,12 @@ pub fn claim() -> Option<std::fs::File> {
 
     // Someone else holds it: ask them to leave, then take over.
     if file.try_lock_exclusive().is_err() {
+        // Windows cannot replace the old instance (see `terminate`), so bring
+        // it forward and let this launch end instead of running two.
+        #[cfg(windows)]
+        if crate::tray::activate_running() {
+            std::process::exit(0);
+        }
         let old = std::fs::read_to_string(&path).unwrap_or_default();
         let old: i32 = old.trim().parse().unwrap_or(0);
         if old > 0 && old != std::process::id() as i32 {

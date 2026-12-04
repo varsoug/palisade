@@ -18,7 +18,7 @@ use palisade_core::ConnState;
 #[path = "tray_win.rs"]
 mod tray_win;
 #[cfg(windows)]
-pub use tray_win::TrayHandle;
+pub use tray_win::{activate_running, TrayHandle};
 
 /// What the tray should tell the user right now.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
