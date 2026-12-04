@@ -550,6 +550,20 @@ impl eframe::App for GpConnect {
                 if settings.close_to_tray && self.tray.is_none() {
                     ui.weak("No system tray on this desktop — closing still quits.");
                 }
+                ui.checkbox(
+                    &mut settings.gpclient_hip,
+                    "Submit HIP report (gpclient)",
+                )
+                .on_hover_text("Pass --hip so gateways that require a host posture report accept the connection.");
+                ui.checkbox(
+                    &mut settings.gpclient_ignore_tls_errors,
+                    "Ignore TLS certificate errors (gpclient)",
+                )
+                .on_hover_text(
+                    "Skips certificate verification: an attacker on the network \
+                     could impersonate the portal and capture your password. \
+                     Enable only for portals with broken certificates.",
+                );
                 ui.horizontal(|ui| {
                     ui.label("openconnect binary:");
                     ui.add(

@@ -31,7 +31,9 @@ config, and the OS keyring.
     - `Backend::Openconnect` — `openconnect --protocol=gp --os=win --user U`
       with optional `--csd-wrapper` (HIP), `--external-browser=xdg-open|open|cmd`
       (SAML) and the portal host last; password goes over stdin/PTY.
-    - `Backend::Gpclient` — `gpclient connect <portal> --os=Windows --user U --hip`
+    - `Backend::Gpclient` — `gpclient [--ignore-tls-errors] connect <portal> --os=Windows --user U [--hip]`
+      (both flags are opt-in via `Settings.gpclient_ignore_tls_errors` /
+      `Settings.gpclient_hip`)
       (note: gpclient wants `Windows`, openconnect wants `win`). A gpclient
       portal looks up `Settings.gpclient_bin` (default `gpclient` on `PATH`);
       it must never be launched through the `openconnect_bin` wrapper.
@@ -132,7 +134,7 @@ and stores that handle, so taking it again from `child.stdin` writes nothing
 and gpclient blocks forever on `read_line()`. Portal auth rejection
 (`auth-failed` / `status=512`) is terminal: do not reconnect, show an error.
 Portal certificates that are not in the system store need `--ignore-tls-errors`
-(passed by the gpclient backend). `ksni` (StatusNotifier) does not exist on
+(enable "Ignore TLS certificate errors" in Settings; off by default). `ksni` (StatusNotifier) does not exist on
 Windows, so `tray_win.rs` implements the tray with `Shell_NotifyIconW`; without
 it `close_to_tray` degrades into killing the app and tearing down the VPN.
 The `.exe` icon comes from `assets/palisade-icon.ico` embedded via

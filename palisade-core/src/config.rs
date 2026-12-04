@@ -79,6 +79,12 @@ pub struct Settings {
     /// Closing or minimising hides the window to the tray instead of quitting,
     /// so the VPN can keep running without a taskbar entry.
     pub close_to_tray: bool,
+    /// gpclient portals: pass `--ignore-tls-errors`. Skips certificate
+    /// verification, so only enable it for portals with broken certificates.
+    pub gpclient_ignore_tls_errors: bool,
+    /// gpclient portals: pass `--hip` so a host posture report is submitted.
+    /// Off by default: gpclient's HIP script fails when run by the root helper.
+    pub gpclient_hip: bool,
     /// Colour scheme. Defaults to Following the desktop.
     #[serde(default)]
     pub theme: Theme,
@@ -91,6 +97,8 @@ impl Default for Settings {
             autostart: false,
             connect_at_startup: false,
             close_to_tray: false,
+            gpclient_ignore_tls_errors: false,
+            gpclient_hip: false,
             openconnect_bin: String::new(),
             gpclient_bin: String::new(),
             theme: Theme::System,

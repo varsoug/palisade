@@ -351,7 +351,11 @@ pub async fn clear_stale_session(bin: &std::path::Path) {
 }
 
 /// Build the openconnect/gpclient command line, portal argument included.
-fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
+fn build_command(
+    portal: &PortalConfig,
+    bin: &PathBuf,
+    settings: &crate::Settings,
+) -> io::Result<Command> {
     if portal.auth == crate::AuthMode::Password && portal.username.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -400,12 +404,17 @@ fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
             //
             // `--os` takes the full name here (Linux|Windows|Mac), unlike
             // openconnect's `--os=win`.
-            cmd.arg("--ignore-tls-errors")
-                .arg("connect")
+            if settings.gpclient_ignore_tls_errors {
+                cmd.arg("--ignore-tls-errors");
+            }
+            cmd.arg("connect")
                 .arg(&portal.portal)
                 .arg("--os=Windows")
                 .arg("--user")
                 .arg(&portal.username);
+            if settings.gpclient_hip {
+                cmd.arg("--hip");
+            }
             if portal.auth == crate::AuthMode::Saml {
                 // Without this gpclient opens its own embedded webview, which
                 // a CLI-spawned process cannot show or drive. `--browser`
@@ -429,7 +438,7 @@ fn spawn_openconnect(
     use nix::pty::openpty;
     use std::os::unix::io::OwnedFd;
 
-    let mut cmd = build_command(portal, bin)?;
+    let mut cmd = build_command(portal, bin, &crate::AppConfig::load().settings)?;
 
     // OpenConnect answers follow-up prompts (OTP challenge) only when its
     // stdin is a TTY, so run it on a PTY and service prompts ourselves via
@@ -469,7 +478,7 @@ fn spawn_openconnect(
     password: Option<&str>,
     bin: &PathBuf,
 ) -> io::Result<(Child, Option<InputHandle>)> {
-    let mut cmd = build_command(portal, bin)?;
+    let mut cmd = build_command(portal, bin, &crate::AppConfig::load().settings)?;
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1046,18 +1055,29 @@ mod tests {
     #[test]
     fn gpclient_argv_is_a_connect_invocation() {
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let cmd = build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap();
+        let cmd = build_command(
+            &p,
+            &PathBuf::from("/bin/gpclient"),
+            &crate::Settings::default(),
+        )
+        .unwrap();
         assert_eq!(
             args_of(&cmd),
-            [
-                "--ignore-tls-errors",
-                "connect",
-                "vpn.etsp.ru",
-                "--os=Windows",
-                "--user",
-                "alice",
-            ]
+            ["connect", "vpn.etsp.ru", "--os=Windows", "--user", "alice",]
         );
+    }
+
+    #[test]
+    fn gpclient_tls_and_hip_follow_settings() {
+        let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
+        let settings = crate::Settings {
+            gpclient_ignore_tls_errors: true,
+            gpclient_hip: true,
+            ..crate::Settings::default()
+        };
+        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient"), &settings).unwrap());
+        assert_eq!(args[0], "--ignore-tls-errors");
+        assert!(args.contains(&"--hip".to_string()));
     }
 
     #[test]
@@ -1068,6 +1088,7 @@ mod tests {
             &build_command(
                 &portal(crate::Backend::Openconnect, crate::AuthMode::Password),
                 &PathBuf::from("/bin/openconnect"),
+                &crate::Settings::default(),
             )
             .unwrap(),
         );
@@ -1078,6 +1099,7 @@ mod tests {
             &build_command(
                 &portal(crate::Backend::Gpclient, crate::AuthMode::Password),
                 &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
             )
             .unwrap(),
         );
@@ -1090,7 +1112,14 @@ mod tests {
         // The password travels over the PTY; a secret in argv is readable by
         // any local user via ps or /proc/<pid>/cmdline.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         for forbidden in ["--passwd-on-stdin", "--password", "-p"] {
             assert!(
                 !args.iter().any(|a| a == forbidden),
@@ -1147,7 +1176,14 @@ mod tests {
         // The HIP/CSD wrapper and the external-browser hook are openconnect
         // features; gpclient handles both itself and would reject the flags.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(!args.iter().any(|a| a.starts_with("--csd-wrapper")));
         assert!(!args.iter().any(|a| a.starts_with("--external-browser")));
         assert!(!args.iter().any(|a| a == "--protocol=gp"));
@@ -1158,19 +1194,40 @@ mod tests {
         // The embedded webview cannot be driven from a spawned child, so SAML
         // must be delegated to the desktop browser.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(args.contains(&"--browser".to_string()));
 
         // Password auth must not carry it.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(!args.contains(&"--browser".to_string()));
     }
 
     #[test]
     fn openconnect_argv_keeps_gp_flags_and_portal_last() {
         let p = portal(crate::Backend::Openconnect, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/openconnect")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/openconnect"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert_eq!(args[0], "--protocol=gp");
         assert!(args.contains(&"--os=win".to_string()));
         assert!(args.iter().any(|a| a.starts_with("--external-browser")));
@@ -1181,7 +1238,12 @@ mod tests {
     fn password_auth_requires_a_username() {
         let mut p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
         p.username.clear();
-        assert!(build_command(&p, &PathBuf::from("/bin/gpclient")).is_err());
+        assert!(build_command(
+            &p,
+            &PathBuf::from("/bin/gpclient"),
+            &crate::Settings::default()
+        )
+        .is_err());
     }
 
     #[test]
