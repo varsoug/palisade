@@ -58,11 +58,11 @@ impl NetInfo {
                 if addr >> 28 == 0xE || addr == u32::MAX {
                     return false;
                 }
+                // Only the on-link entries Windows/Linux add for the
+                // interface itself; pushed routes inside its subnet stay.
                 match own {
-                    Some(ip) if addr == ip && len == 32 => false,
-                    Some(ip) if self.prefix > 0 && len >= self.prefix => {
-                        addr & own_mask != ip & own_mask
-                    }
+                    Some(ip) if len == 32 => addr != ip && addr != ip | !own_mask,
+                    Some(ip) if len == self.prefix => addr & own_mask != ip & own_mask,
                     _ => true,
                 }
             })
@@ -290,6 +290,8 @@ mod tests {
         ]);
         assert!(!n.full_tunnel());
         assert_eq!(n.vpn_routes(), ["10.0.0.0/8", "10.50.11.5/32"]);
+        let inside = net(&["172.16.24.0/24", "172.16.24.128/25"]);
+        assert_eq!(inside.vpn_routes(), ["172.16.24.128/25"]);
     }
 
     #[test]
