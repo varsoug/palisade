@@ -592,6 +592,7 @@ fn process_line(
 /// OpenConnect prints "Enter login credentials" whenever it starts a fresh
 /// authentication dialog — including after a retry, when the password field is
 /// asked for again rather than a one-time code.
+#[cfg_attr(windows, allow(dead_code))]
 fn is_login_prompt(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     l.contains("enter login credentials") || l.contains("enter your username")
