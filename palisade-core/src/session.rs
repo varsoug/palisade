@@ -638,7 +638,9 @@ fn update_details(line: &str, info: &mut TunnelInfo) -> bool {
     if l.contains("esp session established") || l.contains("esp tunnel connected") {
         info.transport = "IPsec (ESP)".into();
     } else if l.contains("using https instead")
-        || (info.transport.is_empty() && l.contains("connected as") && l.contains("using ssl"))
+        || (info.transport.is_empty()
+            && (l.contains("connected as") || l.contains("configured as"))
+            && (l.contains("using ssl") || l.contains("with ssl")))
     {
         info.transport = "SSL (HTTPS)".into();
     }
