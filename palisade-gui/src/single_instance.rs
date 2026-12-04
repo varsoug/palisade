@@ -24,16 +24,6 @@ fn process_exists(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-#[cfg(not(unix))]
-fn signal(_pid: i32, _sig: i32) -> bool {
-    false
-}
-
-#[cfg(not(unix))]
-fn process_exists(_pid: i32) -> bool {
-    false
-}
-
 /// Claims the instance lock, terminating older Palisade processes first.
 ///
 /// Returns the locked file, which must stay alive for the duration of the
