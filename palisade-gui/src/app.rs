@@ -381,7 +381,12 @@ impl GpConnect {
         push(
             "Tunnel IP",
             match net {
-                Some(n) if !n.ip.is_empty() => format!("{}/{}", n.ip, n.prefix),
+                Some(n) if !n.ip.is_empty() => {
+                    // Keep the IPv6 half of a dual-stack "v4 + v6" address.
+                    let v6 = info.ip.split_once(" + ").map_or("", |(_, v6)| v6);
+                    let sep = if v6.is_empty() { "" } else { " + " };
+                    format!("{}/{}{sep}{v6}", n.ip, n.prefix)
+                }
                 _ => info.ip.clone(),
             },
         );
