@@ -23,6 +23,16 @@ pub struct NetInfo {
     pub local_interface: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    /// IPv4 subnets of the other adapters (Wi-Fi, WSL, Docker, ...).
+    pub other_subnets: Vec<LocalSubnet>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LocalSubnet {
+    pub interface: String,
+    /// The adapter's address with its prefix, `a.b.c.d/len`.
+    pub cidr: String,
 }
 
 impl NetInfo {
@@ -57,6 +67,40 @@ impl NetInfo {
                 }
             })
             .collect()
+    }
+}
+
+impl NetInfo {
+    /// VPN routes that overlap another adapter's subnet, as
+    /// `(route, subnet)`. The more specific route wins, so either the VPN
+    /// or the local network becomes partly unreachable.
+    pub fn subnet_conflicts(&self) -> Vec<(&str, &LocalSubnet)> {
+        if self.full_tunnel() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for route in self.vpn_routes() {
+            let Some((addr, len)) = parse_cidr(route) else {
+                continue;
+            };
+            for local in &self.other_subnets {
+                let Some((ip, plen)) = parse_cidr(&local.cidr) else {
+                    continue;
+                };
+                let m = mask(len.min(plen));
+                if addr & m == ip & m {
+                    out.push((route, local));
+                }
+            }
+        }
+        out
+    }
+
+    /// A WSL virtual adapter is present.
+    pub fn has_wsl(&self) -> bool {
+        self.other_subnets
+            .iter()
+            .any(|s| s.interface.contains("WSL"))
     }
 }
 
@@ -110,12 +154,15 @@ $o = [ordered]@{
   local_interface = ''
   rx_bytes = [uint64]$st.ReceivedBytes
   tx_bytes = [uint64]$st.SentBytes
+  other_subnets = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
+      $_.InterfaceIndex -ne $i -and $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*'
+    } | ForEach-Object { [ordered]@{ interface = [string]$_.InterfaceAlias; cidr = "$($_.IPAddress)/$($_.PrefixLength)" } })
 }
 if ($env:PALISADE_GATEWAY_IP) {
   $r = Find-NetRoute -RemoteIPAddress $env:PALISADE_GATEWAY_IP | Where-Object { $_.IPAddress } | Select-Object -First 1
   if ($r) { $o.local_ip = [string]$r.IPAddress; $o.local_interface = [string]$r.InterfaceAlias }
 }
-$o | ConvertTo-Json -Compress
+$o | ConvertTo-Json -Compress -Depth 4
 "#;
 
 #[cfg(windows)]
@@ -190,6 +237,25 @@ fn probe_os(tunnel_ip: &str, gateway_ip: &str) -> Option<NetInfo> {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0)
     };
+    info.other_subnets = addrs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["ifname"] != name.as_str() && i["ifname"] != "lo")
+        .flat_map(|i| {
+            let ifname = i["ifname"].as_str().unwrap_or("").to_string();
+            i["addr_info"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(move |a| {
+                    Some(LocalSubnet {
+                        interface: ifname.clone(),
+                        cidr: format!("{}/{}", a["local"].as_str()?, a["prefixlen"].as_u64()?),
+                    })
+                })
+        })
+        .collect();
     info.rx_bytes = stat("rx_bytes");
     info.tx_bytes = stat("tx_bytes");
     Some(info)
@@ -221,6 +287,25 @@ mod tests {
         ]);
         assert!(!n.full_tunnel());
         assert_eq!(n.vpn_routes(), ["10.0.0.0/8", "10.50.11.5/32"]);
+    }
+
+    #[test]
+    fn subnet_conflicts_and_wsl() {
+        let mut n = net(&["10.0.0.0/8", "10.50.11.5/32"]);
+        n.other_subnets = vec![
+            LocalSubnet {
+                interface: "vEthernet (WSL)".into(),
+                cidr: "172.19.0.1/20".into(),
+            },
+            LocalSubnet {
+                interface: "Docker".into(),
+                cidr: "10.50.0.1/16".into(),
+            },
+        ];
+        let c = n.subnet_conflicts();
+        assert_eq!(c.len(), 2);
+        assert!(c.iter().all(|(_, s)| s.interface == "Docker"));
+        assert!(n.has_wsl());
     }
 
     #[test]

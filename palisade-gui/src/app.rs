@@ -401,6 +401,23 @@ impl GpConnect {
             }
             push("DNS", n.dns.join(", "));
             push("DNS suffix", n.dns_suffix.clone());
+            for (route, local) in n.subnet_conflicts() {
+                push(
+                    "Subnet conflict",
+                    format!(
+                        "{route} overlaps {} on {}: one of them is unreachable",
+                        local.cidr, local.interface
+                    ),
+                );
+            }
+            if n.has_wsl() {
+                push(
+                    "WSL",
+                    "If the VPN is unreachable from WSL2, set networkingMode=mirrored \
+                     and dnsTunneling=true in %UserProfile%\\.wslconfig"
+                        .into(),
+                );
+            }
         }
         if let Some(since) = self.connected_since {
             push("Connected for", fmt_duration(since.elapsed()));
