@@ -989,7 +989,9 @@ mod tests {
         assert!(is_auth_failure("Authentication failure; please try again"));
         assert!(is_auth_failure("Login failed"));
         assert!(is_auth_failure("HTTP 401"));
-        assert!(is_auth_failure("GP response error: reason=auth-failed, status=512"));
+        assert!(is_auth_failure(
+            "GP response error: reason=auth-failed, status=512"
+        ));
         assert!(!is_auth_failure("Connected as 10.0.0.1, using SSL"));
     }
 

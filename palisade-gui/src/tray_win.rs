@@ -133,7 +133,10 @@ fn push_action(actions: &Mutex<Vec<TrayAction>>, action: TrayAction) {
 }
 
 fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 struct Shared {
@@ -167,10 +170,33 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: isize, l: isize) ->
             let show = wide("Show Palisade");
             let toggle = wide(&ctx.shared.toggle_label);
             let quit = wide("Quit");
-            AppendMenuW(menu, MFT_STRING | MFS_ENABLED, ID_SHOW as usize, show.as_ptr());
-            AppendMenuW(menu, MFT_STRING | MFS_ENABLED, ID_TOGGLE as usize, toggle.as_ptr());
-            AppendMenuW(menu, MFT_STRING | MFS_ENABLED, ID_QUIT as usize, quit.as_ptr());
-            let picked = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, ptr::null());
+            AppendMenuW(
+                menu,
+                MFT_STRING | MFS_ENABLED,
+                ID_SHOW as usize,
+                show.as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                MFT_STRING | MFS_ENABLED,
+                ID_TOGGLE as usize,
+                toggle.as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                MFT_STRING | MFS_ENABLED,
+                ID_QUIT as usize,
+                quit.as_ptr(),
+            );
+            let picked = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                ptr::null(),
+            );
             DestroyMenu(menu);
             PostMessageW(hwnd, 0x0050, 0, 0); // WM_NULL
             match picked as u32 {
@@ -178,11 +204,14 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: isize, l: isize) ->
                     push_action(&ctx.actions, TrayAction::ShowWindow);
                 }
                 ID_TOGGLE => {
-                    push_action(&ctx.actions, if ctx.shared.connected || ctx.shared.busy {
-                        TrayAction::Disconnect
-                    } else {
-                        TrayAction::Connect
-                    });
+                    push_action(
+                        &ctx.actions,
+                        if ctx.shared.connected || ctx.shared.busy {
+                            TrayAction::Disconnect
+                        } else {
+                            TrayAction::Connect
+                        },
+                    );
                 }
                 ID_QUIT => {
                     push_action(&ctx.actions, TrayAction::Quit);
@@ -196,7 +225,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w: isize, l: isize) ->
 }
 
 enum Command {
-    Update { state: TrayState, connected: bool, busy: bool },
+    Update {
+        state: TrayState,
+        connected: bool,
+        busy: bool,
+    },
     Quit,
 }
 
@@ -311,7 +344,11 @@ impl TrayHandle {
             tracing::info!("tray: Shell_NotifyIconW(NIM_ADD)={add} h_icon={icon}");
 
             let mut msg = Msg {
-                hwnd: 0, message: 0, w_param: 0, l_param: 0, time: 0,
+                hwnd: 0,
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
                 pt: Point { x: 0, y: 0 },
             };
             let mut quit = false;
@@ -319,11 +356,19 @@ impl TrayHandle {
                 // Pump posted custom messages first.
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
-                        Command::Update { state, connected, busy } => {
+                        Command::Update {
+                            state,
+                            connected,
+                            busy,
+                        } => {
                             let c = &mut *(ctx as *mut TrayContext);
                             c.shared.connected = connected;
                             c.shared.busy = busy;
-                            c.shared.toggle_label = if connected || busy { "Disconnect".into() } else { "Connect".into() };
+                            c.shared.toggle_label = if connected || busy {
+                                "Disconnect".into()
+                            } else {
+                                "Connect".into()
+                            };
                             c.shared.tip = format!("Palisade - {}", state.label);
                             let tip = wide(&c.shared.tip);
                             for (i, ch) in tip.iter().enumerate().take(127) {
@@ -355,7 +400,11 @@ impl TrayHandle {
     pub fn set_state(&self, state: TrayState, _dark: bool) {
         let connected = state.connected;
         let busy = state.busy;
-        let _ = self.tx.send(Command::Update { state, connected, busy });
+        let _ = self.tx.send(Command::Update {
+            state,
+            connected,
+            busy,
+        });
     }
 
     pub fn attach(&self, ctx: egui::Context) {
