@@ -17,7 +17,8 @@ a NixOS flake with a package, module and dev shell) and macOS are best-effort.
 | 🔑 **Two auth modes** | Username/password and SAML SSO via your own browser (OpenConnect `--external-browser`). One-time-code (MFA) prompts are answered in a small dialog. |
 | 🧩 **Two backends** | Drive the tunnel with the `openconnect` CLI (default) or with `gpclient`, which performs the portal login itself and presents a different client profile to the portal. |
 | 🧅 **Real VPN** | Portal discovery, gateway connect, ESP tunnel, reconnect on unexpected drop, live log view. |
-| 🪟 **Windows first** | The primary platform: system tray, self-elevation, Credential Manager, GPConnect service cleanup. |
+| 🪟 **Windows first** | The primary platform: system tray (theme-aware icons, reconnect on wake), self-elevation, Credential Manager, GPConnect service cleanup. |
+| 🧬 **Per-portal options** | Backend, auth mode, password storage (keyring/config file), HIP report (auto/off/built-in/custom script), direct-gateway connect. |
 | 🐧 **NixOS-first** | `nix build`, a `services.rustyconnect` NixOS module (declarative portals, sudo wrapper, keyring), and a ready dev shell. |
 | 📋 **Error mapping** | Failure messages mapped to the official client's taxonomy (see `docs/protocol-notes.md`, REA-backed RE notes). |
 
@@ -28,14 +29,19 @@ a NixOS flake with a package, module and dev shell) and macOS are best-effort.
 2. Choose **Password** or **SAML (browser)** auth.
 3. Pick a **backend**: `openconnect` (default) or `gpclient`. See
    [Backends](#backends) if the portal asks for a one-time code.
-4. Click **Connect**. For password auth you can choose to remember the
+4. Optional per-portal settings in the same dialog: **HIP report** (needed
+   by portals that demand a posture check) and **Gateway** (connect to the
+   gateway directly, skipping portal discovery).
+5. Click **Connect**. For password auth you can choose to remember the
    password — per portal, either in the system keyring or (with a warning)
    in the config file.
 
 Config lives in the platform config dir (`~/.config/rustyconnect/config.json` on
 Linux, `%APPDATA%\RustyConnect\rustyconnect\` on Windows). When there is no user
 config, the app falls back to `/etc/rustyconnect/config.json` — that is how the
-NixOS module provisions portals declaratively.
+NixOS module provisions portals declaratively. Upgrading from Palisade?
+Pre-rename configs, keyring entries and the autostart entry are migrated
+automatically on first run.
 
 ## 🐧 NixOS
 

@@ -29,19 +29,24 @@ config, and the OS keyring.
     current-thread tokio runtime (the GUI is synchronous). Builds the command
     line for the portal's `Backend` and spawns it with `kill_on_drop(true)`:
     - `Backend::Openconnect` — `openconnect --protocol=gp --os=win --user U`
-      with optional `--csd-wrapper` (HIP), `--external-browser=xdg-open|open|cmd`
-      (SAML) and the portal host last; password goes over stdin/PTY.
-    - `Backend::Gpclient` — `gpclient [--ignore-tls-errors] connect <portal>
-      --os=Windows --user U` (+ `--browser` for SAML) [--hip]
-      (the TLS/hip flags are opt-in via `Settings.gpclient_ignore_tls_errors` /
-      `Settings.gpclient_hip`; note: gpclient wants `Windows`, openconnect
-      wants `win`). A gpclient portal looks up `Settings.gpclient_bin`
-      (default `gpclient` on `PATH`); it must never be launched through the
-      `openconnect_bin` wrapper. gpclient does the portal login over HTTP and
-      submits HIP itself. On Unix it requires a TTY for its prompts (`inquire`
-      bails with "The input device is not a TTY"). On Windows child stdin is a
-      pipe and the password is written from `pump_output` through the
-      `input_slot` handle (see Deployment).
+      with optional `--csd-wrapper` (HIP, driven by `PortalConfig.hip_report`),
+      `--external-browser=xdg-open|open|cmd` (SAML) and the connect target
+      last — `PortalConfig.gateway` when set (direct gateway), else the
+      portal host; password goes over stdin/PTY.
+    - `Backend::Gpclient` — `gpclient [--ignore-tls-errors] connect <target>
+      --os=Windows --user U` (+ `--browser` for SAML) [--hip] [--as-gateway]
+      (TLS flag is opt-in via `Settings.gpclient_ignore_tls_errors`; `--hip`
+      comes from `PortalConfig.hip_report`, `Auto` deferring to
+      `Settings.gpclient_hip`; `--as-gateway` when `PortalConfig.gateway` is
+      set; note: gpclient wants `Windows`, openconnect wants `win`). A
+      gpclient portal looks up `Settings.gpclient_bin` (default `gpclient`
+      on `PATH`); it must never be launched through the `openconnect_bin`
+      wrapper. gpclient does the portal login over HTTP and submits HIP
+      itself (its `--hip` is a bare flag — no custom script support). On
+      Unix it requires a TTY for its prompts (`inquire` bails with "The
+      input device is not a TTY"). On Windows child stdin is a pipe and the
+      password is written from `pump_output` through the `input_slot` handle
+      (see Deployment).
     On Unix the child runs on a PTY so follow-up prompts can be answered; echo
     is disabled before spawn and the password/OTP are only ever written to the
     PTY, never passed as argv. The pump task parses "Connected as …"/auth-failure
@@ -50,12 +55,15 @@ config, and the OS keyring.
     set.
   - `src/config.rs` — `AppConfig` (portals, last used, settings) as JSON in the
     platform config dir. Contains no secrets by default; `PortalConfig.password`
-    is populated only when the user opts into `Settings::password_storage =
-    ConfigFile` (plaintext — the settings UI shows a warning).
+    is populated only when the user opts into `PortalConfig::password_storage =
+    ConfigFile` (plaintext — the portal editor shows a warning). `load()` also
+    migrates pre-rename Palisade configs (adopt/merge portals, keep new
+    settings) — see ROADMAP.md.
   - `src/lib.rs` — keyring helpers (`keyring` crate, service `rustyconnect`,
-    account `portal|username`). Also `src/netinfo.rs` — post-connect probes
-    (tunnel IP, routes, DNS) behind `NetInfo`, used by the connection-details
-    UI.
+    account `portal|username`, read-fallback to the legacy `palisade`
+    service). Also `src/netinfo.rs` — post-connect probes (tunnel IP,
+    routes, DNS) behind `NetInfo`, data layer for a future
+    connection-details UI.
 - `rustyconnect-gui/` — CPUI binary (`rustyconnect`): portal list editor, password
   prompt, connect/disconnect, rolling log view, settings, system tray.
   `src/main.rs` holds `RustyConnect`, the `cpui::App` implementation — all UI
@@ -67,7 +75,11 @@ config, and the OS keyring.
   `src/tray.rs` + `src/tray_win.rs` implement the Windows tray with
   `Shell_NotifyIconW` on its own thread; menu/click actions go into a shared
   queue the UI drains each frame, and clicks wake the UI through the same
-  `WakeSlot`. Non-Windows `tray::start` returns `None` (no tray yet).
+  `WakeSlot`. The tray window also receives `WM_POWERBROADCAST` (resume →
+  `TrayAction::SystemResume`) and theme-change broadcasts (system dark/light
+  picks the icon glyph — independent of the app theme). `activate_running()`
+  lets a second instance show the first one's window. Non-Windows
+  `tray::start` returns `None` (no tray yet).
   Settings controls write straight into `config.settings` and save on every
   change (no draft/Save step); `settings.log_dir` overrides the default
   `logs/` next to the executable for per-session log files, pruned to
@@ -199,12 +211,19 @@ survives `gpclient.exe` exiting. `disconnect_cleanup`/`clear_stale_session`
 therefore run `net stop GPConnect` + `net start GPConnect`
 (`restart_gpconnect_service`), which makes the service run its own VPN-task
 cancel path and restores routes/DNS — killing only the child leaves the
-tunnel (and broken internet) behind. gpclient's "Connected to VPN" line
+tunnel (and broken internet) behind. `clear_stale_session` first checks
+`stale_session_present()` (VPN-ish adapter with an IPv4 from `ipconfig
+/all`, or a stray `gpclient.exe`/`openconnect.exe` from `tasklist`) and
+skips the restart entirely when nothing is stale; otherwise it
+`taskkill /F`s orphaned backends first. gpclient's "Connected to VPN" line
 carries no address, so `tunnel_ip()` fills `TunnelInfo.ip` from `ipconfig
-/all` (prefers adapters named Palo Alto/GlobalProtect/Wintun/PPP/VPN).
+/all` (prefers adapters named Palo Alto/GlobalProtect/Wintun/PPP/VPN —
+note ipconfig puts a blank line after each adapter header; `parse_tunnel_ip`
+handles that).
 The tray is hand-rolled Win32 (`tray_win.rs`): a hidden message window
 receives `WM_TRAYICON` callbacks and owns the `NOTIFYICONDATA`; the icon is
-the app icon embedded via `icons.rc` (`IDI_ICON1`). Left click toggles the
+a Solar Bold glyph set embedded via `icons.rc` (`IDI_TRAY_{IDLE,CONNECTED}_{LIGHT,DARK}`,
+sources in `assets/tray-src/`). Left click toggles the
 window (ShowWindow/SetForegroundWindow on the HWND found by `main_hwnd()`),
 middle click toggles the tunnel, right click opens a native popup menu
 (Show / Connect-Disconnect / Quit). Actions are pushed into a shared queue
