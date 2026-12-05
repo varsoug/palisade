@@ -75,6 +75,8 @@ struct RustyConnect {
     ed_hip: HipReport,
     /// Script path while `ed_hip` is `CustomScript`.
     ed_hip_script: String,
+    /// Optional gateway address: non-empty means direct-gateway connect.
+    ed_gateway: String,
     /// "Store password in config file?" confirmation popup.
     storage_confirm_open: bool,
     editor_error: String,
@@ -131,6 +133,7 @@ impl RustyConnect {
             ed_storage: PasswordStorage::Keyring,
             ed_hip: HipReport::Auto,
             ed_hip_script: String::new(),
+            ed_gateway: String::new(),
             storage_confirm_open: false,
             editor_error: String::new(),
             tab: Tab::Portals,
@@ -488,7 +491,7 @@ impl RustyConnect {
     }
 
     fn open_editor(&mut self, idx: Option<usize>) {
-        let (name, host, username, saml, gpclient, reuse, storage, hip, hip_script) =
+        let (name, host, username, saml, gpclient, reuse, storage, hip, hip_script, gateway) =
             match idx.and_then(|i| self.config.portals.get(i)) {
                 Some(p) => {
                     let script = match &p.hip_report {
@@ -513,6 +516,7 @@ impl RustyConnect {
                             other => other.clone(),
                         },
                         script,
+                        p.gateway.clone().unwrap_or_default(),
                     )
                 }
                 None => (
@@ -524,6 +528,7 @@ impl RustyConnect {
                     true,
                     PasswordStorage::Keyring,
                     HipReport::Auto,
+                    String::new(),
                     String::new(),
                 ),
             };
@@ -537,6 +542,7 @@ impl RustyConnect {
         self.ed_storage = storage;
         self.ed_hip = hip;
         self.ed_hip_script = hip_script;
+        self.ed_gateway = gateway;
         self.editor_error.clear();
         self.editor_open = true;
     }
@@ -577,6 +583,10 @@ impl RustyConnect {
                     HipReport::CustomScript(std::path::PathBuf::from(path))
                 }
                 other => other.clone(),
+            },
+            gateway: {
+                let g = self.ed_gateway.trim();
+                (!g.is_empty()).then(|| g.to_string())
             },
         };
         match self.editing.take() {
@@ -1264,6 +1274,9 @@ impl RustyConnect {
                     ui.text_input(&mut self.ed_hip_script)
                         .placeholder("Path to HIP script (prints XML on stdout)");
                 }
+                ui.text("Gateway (optional)").muted().text_size(12.);
+                ui.text_input(&mut self.ed_gateway)
+                    .placeholder("Direct gateway address — skips portal discovery");
                 ui.checkbox(
                     &mut self.ed_reuse,
                     "Reuse saved login and password for repeated prompts",

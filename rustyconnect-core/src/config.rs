@@ -58,6 +58,12 @@ pub struct PortalConfig {
     /// one refuse the tunnel without it; `Auto` keeps the backend default.
     #[serde(default)]
     pub hip_report: HipReport,
+    /// Gateway address for direct connect: when set, the client talks to the
+    /// gateway itself instead of doing portal discovery first (gpclient gets
+    /// `--as-gateway`; openconnect is pointed at the host directly). Empty /
+    /// absent means the normal portal flow via `portal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -338,6 +344,7 @@ mod tests {
             password: None,
             password_storage: PasswordStorage::Keyring,
             hip_report: HipReport::Auto,
+            gateway: None,
         });
         cfg.last_portal = Some(0);
         let json = serde_json::to_string(&cfg).unwrap();

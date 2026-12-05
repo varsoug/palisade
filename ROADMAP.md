@@ -47,14 +47,16 @@ plus a warning (gpclient has no custom-script flag — verified against
 `gpclient connect --help`). A real HIP portal is needed for end-to-end
 verification; arg plumbing is unit-tested.
 
-### ⬜ Per-portal direct-gateway connect — **designed, needs UI**
+### 🔨 Per-portal direct-gateway connect — code done, live check pending
 
-`PortalConfig.direct_gateway: bool`. `gpclient` gets `--as-gateway`;
-`openconnect` already talks to whatever host it's given, so pass the
-gateway address as the portal host. Editor checkbox "Connect directly to
-gateway (skip portal)". Future: auto-fallback — the portal's getconfig
-response contains the gateway address; cache it and fall back when the
-portal is unreachable.
+`PortalConfig.gateway: Option<String>` — when set, the connect target is
+the gateway instead of the portal. gpclient gets `--as-gateway` (verified
+in `gpclient connect --help`); openconnect has no such flag, so the
+gateway host is simply the positional argument (GP gateways serve the
+same XML API — needs live verification). Editor: optional "Gateway"
+field; empty = normal portal flow. Future: auto-fallback — cache the
+gateway address from the portal's getconfig response and offer/auto-use
+it when the portal is unreachable.
 
 ### ⬜ gp-protocol evaluation — **high priority**
 

@@ -537,6 +537,15 @@ fn build_command(
 
     let mut cmd = Command::new(bin);
 
+    // Direct gateway connect: talk to the gateway itself instead of the
+    // portal that would normally hand us its address.
+    let target = portal
+        .gateway
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .unwrap_or(&portal.portal);
+
     match portal.backend {
         crate::Backend::Openconnect => {
             cmd.arg("--protocol=gp")
@@ -570,7 +579,7 @@ fn build_command(
                 // command to open the SSO URL in the user's browser.
                 cmd.arg(format!("--external-browser={}", browser_opener()));
             }
-            cmd.arg(&portal.portal);
+            cmd.arg(target);
         }
         crate::Backend::Gpclient => {
             // `gpclient connect <portal> [options]`. It performs the portal
@@ -584,7 +593,7 @@ fn build_command(
                 cmd.arg("--ignore-tls-errors");
             }
             cmd.arg("connect")
-                .arg(&portal.portal)
+                .arg(target)
                 .arg("--os=Windows")
                 .arg("--user")
                 .arg(&portal.username);
@@ -608,6 +617,16 @@ fn build_command(
                     );
                     cmd.arg("--hip");
                 }
+            }
+            if portal
+                .gateway
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|g| !g.is_empty())
+            {
+                // `--as-gateway`: the SERVER argument is a gateway, not a
+                // portal — no portal discovery step.
+                cmd.arg("--as-gateway");
             }
             if portal.auth == crate::AuthMode::Saml {
                 // Without this gpclient opens its own embedded webview, which
@@ -1395,6 +1414,7 @@ mod tests {
             password: None,
             password_storage: crate::PasswordStorage::Keyring,
             hip_report: crate::HipReport::Auto,
+            gateway: None,
         }
     }
 
@@ -1472,6 +1492,34 @@ mod tests {
         p.hip_report = crate::HipReport::CustomScript(PathBuf::from("/opt/hip.sh"));
         let args = args_of(&build_command(&p, &bin, &settings).unwrap());
         assert!(args.contains(&"--csd-wrapper=/opt/hip.sh".to_string()));
+    }
+
+    #[test]
+    fn direct_gateway_replaces_portal_target() {
+        let bin = PathBuf::from("/bin/gpclient");
+        let settings = crate::Settings::default();
+        let mut p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
+        p.gateway = Some("gw.corp.example".into());
+        let args = args_of(&build_command(&p, &bin, &settings).unwrap());
+        assert!(args.contains(&"--as-gateway".to_string()));
+        // The connect target is the gateway, not the portal host.
+        assert!(args.contains(&"gw.corp.example".to_string()));
+        assert!(!args.contains(&"vpn.etsp.ru".to_string()));
+
+        // openconnect has no --as-gateway flag: the gateway host is simply
+        // the positional argument.
+        let mut p = portal(crate::Backend::Openconnect, crate::AuthMode::Password);
+        p.gateway = Some("gw.corp.example".into());
+        let args = args_of(&build_command(&p, &bin, &settings).unwrap());
+        assert!(!args.contains(&"--as-gateway".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("gw.corp.example"));
+
+        // Empty gateway string means the normal portal flow.
+        let mut p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
+        p.gateway = Some("  ".into());
+        let args = args_of(&build_command(&p, &bin, &settings).unwrap());
+        assert!(!args.contains(&"--as-gateway".to_string()));
+        assert!(args.contains(&"vpn.etsp.ru".to_string()));
     }
 
     #[test]
