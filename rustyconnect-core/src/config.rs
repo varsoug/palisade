@@ -54,6 +54,10 @@ pub struct PortalConfig {
     /// Where this portal's remembered password is stored.
     #[serde(default)]
     pub password_storage: PasswordStorage,
+    /// Host Information Profile (HIP) posture report. Portals that require
+    /// one refuse the tunnel without it; `Auto` keeps the backend default.
+    #[serde(default)]
+    pub hip_report: HipReport,
 }
 
 fn default_true() -> bool {
@@ -68,6 +72,26 @@ pub enum Theme {
     System,
     Dark,
     Light,
+}
+
+/// Host Information Profile (HIP) report submitted to portals that demand a
+/// posture check before letting the tunnel up.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HipReport {
+    /// Backend default: openconnect submits the `hipreport.sh` shipped next
+    /// to its binary when one exists; gpclient follows the global
+    /// `Settings::gpclient_hip` toggle.
+    #[default]
+    Auto,
+    /// Never submit a HIP report.
+    Off,
+    /// The backend's built-in report generator (gpclient `--hip`;
+    /// openconnect's bundled `hipreport.sh`).
+    BuiltIn,
+    /// Run this script instead; it must print the HIP XML on stdout
+    /// (openconnect `--csd-wrapper`). gpclient has no custom-script flag —
+    /// it falls back to `--hip` with a warning.
+    CustomScript(PathBuf),
 }
 
 /// Where "remembered" portal passwords are stored.
@@ -313,6 +337,7 @@ mod tests {
             reuse_credentials: true,
             password: None,
             password_storage: PasswordStorage::Keyring,
+            hip_report: HipReport::Auto,
         });
         cfg.last_portal = Some(0);
         let json = serde_json::to_string(&cfg).unwrap();

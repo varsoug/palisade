@@ -9,7 +9,9 @@ mod config;
 pub mod netinfo;
 mod session;
 
-pub use config::{AppConfig, AuthMode, Backend, PasswordStorage, PortalConfig, Settings, Theme};
+pub use config::{
+    AppConfig, AuthMode, Backend, HipReport, PasswordStorage, PortalConfig, Settings, Theme,
+};
 pub use netinfo::NetInfo;
 pub use session::{
     ConnEvent, ConnState, Session, TunnelInfo, DEFAULT_GPCLIENT_BIN, DEFAULT_OPENCONNECT_BIN,

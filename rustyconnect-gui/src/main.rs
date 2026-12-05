@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use cpui::{App, Color, Options, Ui, Window};
 use rustyconnect_core::{
     delete_password, get_password, store_password, AppConfig, AuthMode, Backend, ConnEvent,
-    ConnState, PasswordStorage, PortalConfig, Session, Theme,
+    ConnState, HipReport, PasswordStorage, PortalConfig, Session, Theme,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tray::{TrayAction, TrayState, WakeSlot};
@@ -72,6 +72,9 @@ struct RustyConnect {
     ed_gpclient: bool,
     ed_reuse: bool,
     ed_storage: PasswordStorage,
+    ed_hip: HipReport,
+    /// Script path while `ed_hip` is `CustomScript`.
+    ed_hip_script: String,
     /// "Store password in config file?" confirmation popup.
     storage_confirm_open: bool,
     editor_error: String,
@@ -126,6 +129,8 @@ impl RustyConnect {
             ed_gpclient: false,
             ed_reuse: true,
             ed_storage: PasswordStorage::Keyring,
+            ed_hip: HipReport::Auto,
+            ed_hip_script: String::new(),
             storage_confirm_open: false,
             editor_error: String::new(),
             tab: Tab::Portals,
@@ -483,17 +488,33 @@ impl RustyConnect {
     }
 
     fn open_editor(&mut self, idx: Option<usize>) {
-        let (name, host, username, saml, gpclient, reuse, storage) =
+        let (name, host, username, saml, gpclient, reuse, storage, hip, hip_script) =
             match idx.and_then(|i| self.config.portals.get(i)) {
-                Some(p) => (
-                    p.name.clone(),
-                    p.portal.clone(),
-                    p.username.clone(),
-                    p.auth == AuthMode::Saml,
-                    p.backend == Backend::Gpclient,
-                    p.reuse_credentials,
-                    p.password_storage,
-                ),
+                Some(p) => {
+                    let script = match &p.hip_report {
+                        HipReport::CustomScript(path) => path.display().to_string(),
+                        _ => String::new(),
+                    };
+                    (
+                        p.name.clone(),
+                        p.portal.clone(),
+                        p.username.clone(),
+                        p.auth == AuthMode::Saml,
+                        p.backend == Backend::Gpclient,
+                        p.reuse_credentials,
+                        p.password_storage,
+                        // Canonicalise: the editor keeps the script path in
+                        // `ed_hip_script`, so `ed_hip` always holds an empty
+                        // CustomScript for the radio comparison to work.
+                        match &p.hip_report {
+                            HipReport::CustomScript(_) => {
+                                HipReport::CustomScript(std::path::PathBuf::new())
+                            }
+                            other => other.clone(),
+                        },
+                        script,
+                    )
+                }
                 None => (
                     String::new(),
                     String::new(),
@@ -502,6 +523,8 @@ impl RustyConnect {
                     false,
                     true,
                     PasswordStorage::Keyring,
+                    HipReport::Auto,
+                    String::new(),
                 ),
             };
         self.editing = idx;
@@ -512,6 +535,8 @@ impl RustyConnect {
         self.ed_gpclient = gpclient;
         self.ed_reuse = reuse;
         self.ed_storage = storage;
+        self.ed_hip = hip;
+        self.ed_hip_script = hip_script;
         self.editor_error.clear();
         self.editor_open = true;
     }
@@ -541,6 +566,18 @@ impl RustyConnect {
             reuse_credentials: self.ed_reuse,
             password: None,
             password_storage: self.ed_storage,
+            hip_report: match &self.ed_hip {
+                HipReport::CustomScript(_) => {
+                    let path = self.ed_hip_script.trim();
+                    if path.is_empty() {
+                        self.editor_error =
+                            "HIP script path is required for a custom script.".into();
+                        return;
+                    }
+                    HipReport::CustomScript(std::path::PathBuf::from(path))
+                }
+                other => other.clone(),
+            },
         };
         match self.editing.take() {
             Some(idx) if idx < self.config.portals.len() => {
@@ -1207,6 +1244,26 @@ impl RustyConnect {
                     ui.radio(&mut self.ed_gpclient, false, "openconnect");
                     ui.radio(&mut self.ed_gpclient, true, "gpclient");
                 });
+                ui.text("HIP report").muted().text_size(12.);
+                ui.text("Some portals require a host posture report before connecting.")
+                    .muted()
+                    .text_size(11.);
+                ui.row().gap(18.).children(|ui| {
+                    ui.radio(&mut self.ed_hip, HipReport::Auto, "Auto");
+                    ui.radio(&mut self.ed_hip, HipReport::Off, "Off");
+                    ui.radio(&mut self.ed_hip, HipReport::BuiltIn, "Built-in");
+                });
+                ui.row().gap(18.).children(|ui| {
+                    ui.radio(
+                        &mut self.ed_hip,
+                        HipReport::CustomScript(std::path::PathBuf::new()),
+                        "Custom script…",
+                    );
+                });
+                if matches!(self.ed_hip, HipReport::CustomScript(_)) {
+                    ui.text_input(&mut self.ed_hip_script)
+                        .placeholder("Path to HIP script (prints XML on stdout)");
+                }
                 ui.checkbox(
                     &mut self.ed_reuse,
                     "Reuse saved login and password for repeated prompts",

@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -548,16 +548,20 @@ fn build_command(
                 .arg("--user")
                 .arg(&portal.username);
 
-            // HIP (host posture) report: if the package ships hipreport.sh
-            // next to the binary, submit it — portals that demand HIP fail
-            // auth without it.
-            let hip = bin
-                .parent()
-                .and_then(|d| {
-                    d.parent()
-                        .map(|p| p.join("libexec/openconnect/hipreport.sh"))
-                })
-                .filter(|p| p.exists());
+            // HIP (host posture) report: portals that demand one refuse the
+            // tunnel without it. Per-portal `hip_report` picks the mode;
+            // `Auto` keeps the historical behaviour of submitting the
+            // hipreport.sh shipped next to the binary when present.
+            let hip = match &portal.hip_report {
+                crate::HipReport::Off => None,
+                crate::HipReport::Auto | crate::HipReport::BuiltIn => hipreport_script(bin),
+                crate::HipReport::CustomScript(p) => {
+                    if !p.exists() {
+                        tracing::warn!("HIP script {} does not exist", p.display());
+                    }
+                    Some(p.clone())
+                }
+            };
             if let Some(hip) = hip {
                 cmd.arg(format!("--csd-wrapper={}", hip.display()));
             }
@@ -584,8 +588,26 @@ fn build_command(
                 .arg("--os=Windows")
                 .arg("--user")
                 .arg(&portal.username);
-            if settings.gpclient_hip {
-                cmd.arg("--hip");
+            match &portal.hip_report {
+                crate::HipReport::Off => {}
+                crate::HipReport::Auto => {
+                    if settings.gpclient_hip {
+                        cmd.arg("--hip");
+                    }
+                }
+                crate::HipReport::BuiltIn => {
+                    cmd.arg("--hip");
+                }
+                crate::HipReport::CustomScript(_) => {
+                    // gpclient's --hip is a bare flag — it has no custom
+                    // script option (that lives in the commercial GP Connect
+                    // GUI). Submit its built-in report instead.
+                    tracing::warn!(
+                        "portal '{}': gpclient cannot run a custom HIP script; using --hip",
+                        portal.name
+                    );
+                    cmd.arg("--hip");
+                }
             }
             if portal.auth == crate::AuthMode::Saml {
                 // Without this gpclient opens its own embedded webview, which
@@ -600,6 +622,17 @@ fn build_command(
     cmd.kill_on_drop(true);
     hide_console(&mut cmd);
     Ok(cmd)
+}
+
+/// The `hipreport.sh` an OpenConnect package ships next to its binary
+/// (`<prefix>/libexec/openconnect/hipreport.sh`), when present.
+fn hipreport_script(bin: &Path) -> Option<PathBuf> {
+    bin.parent()
+        .and_then(|d| {
+            d.parent()
+                .map(|p| p.join("libexec/openconnect/hipreport.sh"))
+        })
+        .filter(|p| p.exists())
 }
 
 #[cfg(unix)]
@@ -1361,6 +1394,7 @@ mod tests {
             reuse_credentials: true,
             password: None,
             password_storage: crate::PasswordStorage::Keyring,
+            hip_report: crate::HipReport::Auto,
         }
     }
 
@@ -1403,6 +1437,41 @@ mod tests {
         let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient"), &settings).unwrap());
         assert_eq!(args[0], "--ignore-tls-errors");
         assert!(args.contains(&"--hip".to_string()));
+    }
+
+    #[test]
+    fn per_portal_hip_report_overrides_gpclient_global_toggle() {
+        let settings = crate::Settings {
+            gpclient_hip: true,
+            ..crate::Settings::default()
+        };
+        let mut p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
+        let bin = PathBuf::from("/bin/gpclient");
+
+        // Portal-level Off wins over the global toggle.
+        p.hip_report = crate::HipReport::Off;
+        let args = args_of(&build_command(&p, &bin, &settings).unwrap());
+        assert!(!args.contains(&"--hip".to_string()));
+
+        // BuiltIn submits the report even with the global toggle off.
+        p.hip_report = crate::HipReport::BuiltIn;
+        let args = args_of(&build_command(&p, &bin, &crate::Settings::default()).unwrap());
+        assert!(args.contains(&"--hip".to_string()));
+    }
+
+    #[test]
+    fn openconnect_hip_modes_map_to_csd_wrapper() {
+        let bin = PathBuf::from("/nonexistent/openconnect");
+        let settings = crate::Settings::default();
+        let mut p = portal(crate::Backend::Openconnect, crate::AuthMode::Password);
+
+        p.hip_report = crate::HipReport::Off;
+        let args = args_of(&build_command(&p, &bin, &settings).unwrap());
+        assert!(!args.iter().any(|a| a.starts_with("--csd-wrapper")));
+
+        p.hip_report = crate::HipReport::CustomScript(PathBuf::from("/opt/hip.sh"));
+        let args = args_of(&build_command(&p, &bin, &settings).unwrap());
+        assert!(args.contains(&"--csd-wrapper=/opt/hip.sh".to_string()));
     }
 
     #[test]

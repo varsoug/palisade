@@ -34,27 +34,18 @@ tunnel IP lookup was silently dead. Live verification (kill GUI mid-
 tunnel → restart → connect) stays on the manual checklist; do NOT run it
 unattended — the portal blocks AI agents (see docs/workflow.md).
 
-### ⬜ Per-portal HIP report option — **designed, needs UI**
+### 🔨 Per-portal HIP report option — code done, live check pending
 
-Not all portals require HIP; those that do cut network access without a
-report. Add to `PortalConfig`:
-
-```rust
-pub enum HipReport {
-    Off,                    // default
-    BuiltIn,                // generate a standard report ourselves
-    CustomScript(PathBuf),  // run a user script; its stdout is the XML
-}
-```
-
-Backend mapping: `gpclient` → `--hip` / `--hip=<path>`; `openconnect` →
-`--csd-wrapper <script>` (script gets `--cookie/--md5/--client-ip` args and
-prints XML on stdout — see openconnect `trojans/hipreport.sh`). For
-`openconnect` + `BuiltIn` we need our own generator — **openprotect
-(Apache-2.0) has one, including gateway-IP pinning for flaky DNS; study and
-reuse**. UI: dropdown in the portal editor + explanation text. Testing:
-user has no HIP portal — implement behind the flag, verify arg plumbing
-with a mock script, mark manual verification pending.
+`PortalConfig.hip_report: HipReport` (`Auto` default = old behaviour,
+`Off`, `BuiltIn`, `CustomScript(PathBuf)`) with a radio group + script-path
+field in the portal editor. Mapping: openconnect → `Off` drops
+`--csd-wrapper`, `Auto`/`BuiltIn` keep the bundled `hipreport.sh`
+discovery, `CustomScript` → `--csd-wrapper=<path>` (script prints XML on
+stdout). gpclient → `Off` nothing, `Auto` follows the global
+`Settings.gpclient_hip`, `BuiltIn` → `--hip`, `CustomScript` → `--hip`
+plus a warning (gpclient has no custom-script flag — verified against
+`gpclient connect --help`). A real HIP portal is needed for end-to-end
+verification; arg plumbing is unit-tested.
 
 ### ⬜ Per-portal direct-gateway connect — **designed, needs UI**
 

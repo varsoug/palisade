@@ -347,6 +347,7 @@ mod tests {
             reuse_credentials: true,
             password: None,
             password_storage: rustyconnect_core::PasswordStorage::Keyring,
+            hip_report: rustyconnect_core::HipReport::Auto,
         });
         cfg.last_portal = Some(0);
         cfg.settings.close_to_tray = true;
@@ -370,6 +371,7 @@ mod tests {
             reuse_credentials: true,
             password: None,
             password_storage: rustyconnect_core::PasswordStorage::Keyring,
+            hip_report: rustyconnect_core::HipReport::Auto,
         };
         let json = serde_json::to_string(&portal).unwrap();
         assert!(!json.contains(password));
