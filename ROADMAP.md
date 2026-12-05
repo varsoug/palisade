@@ -68,15 +68,18 @@ FFI (`gp-openconnect-sys`): no pure-Rust GP protocol implementation exists
 to adopt. The child-process backend architecture stays; "native protocol
 backend" moves to far-future research.
 
-### ⬜ Release engineering
+### 🔨 Release engineering — in progress
 
-- Versioning + `CHANGELOG.md`, git tag workflow.
-- `cargo build --release` pipeline docs; unsigned-binary SmartScreen note
-  already in README — add installer story or document manual install.
-- NixOS `nix flake check` must stay green; verify `rustyconnect-helper`
-  workspace still builds.
-- Decide Linux tray timing (see backlog) — close-to-tray currently degrades
-  to quit on Linux.
+- ✅ `CHANGELOG.md` created; release process documented in
+  `docs/workflow.md` (changelog → version bump → `v*` tag → release.yml
+  zip). Version stays `0.1.0` until the first tagged release.
+- ✅ CI now builds `rustyconnect-helper` (was missing).
+- ⬜ Remaining: sign off the manual checklist (needs a HIP portal for the
+  HIP item and failsafe-armed live tests), first `v0.1.0` tag, installer
+  story or documented manual install (manual install already documented).
+- ⬜ Linux tray timing — close-to-tray currently degrades to quit on
+  Linux; decide whether it blocks 1.0 or lands in post-1.0 with
+  StatusNotifierItem.
 
 ## Post-1.0 backlog
 

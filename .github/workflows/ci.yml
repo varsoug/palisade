@@ -20,6 +20,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The privileged Linux helper is a separate workspace (not a member of
+      # the root one), so it needs its own build.
+      - run: cargo build --release --manifest-path rustyconnect-helper/Cargo.toml
 
   # Windows is the primary target; the Linux job never compiles tray_win.rs
   # and the other cfg(windows) code.

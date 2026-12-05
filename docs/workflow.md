@@ -86,18 +86,33 @@ each item under the watchdog rule above:
 - [ ] Password dialog: remember in keyring vs config file; per-portal
       storage switch moves the secret correctly.
 - [ ] Portal editor: add/edit/delete, SAML vs password, openconnect vs
-      gpclient backend.
+      gpclient backend, HIP report modes, gateway field.
 - [ ] Settings: every control live-saves to `config.json`.
+- [ ] HIP report: only verifiable against a HIP-requiring portal (none
+      available) — otherwise check the spawned command line in logs.
+- [ ] Direct gateway: connect via `gateway` field on gpclient
+      (`--as-gateway` in logs) and openconnect (positional host).
+- [ ] Second instance: launch twice → second run shows the first window.
 
 ## Releasing
 
-1. `cargo build --release` (Windows: MSVC target; see toolchain notes).
-2. Tag `vX.Y.Z`, write `CHANGELOG.md` entry.
-3. Windows builds are unsigned — SmartScreen warning is expected; document
-   it (README already does). No installer automation yet.
-4. `nix flake check` must pass for the NixOS module + package.
-5. `rustyconnect-helper` is a separate workspace:
-   `cargo build --release --manifest-path rustyconnect-helper/Cargo.toml`.
+1. Keep `CHANGELOG.md` current — move "Unreleased" entries under a
+   `## [X.Y.Z] - YYYY-MM-DD` heading and bump `version` in the root
+   `Cargo.toml` (`[workspace.package]`).
+2. `cargo build --release` (Windows: MSVC target; see toolchain notes).
+3. Tag `vX.Y.Z` and push — `.github/workflows/release.yml` builds
+   `rustyconnect-windows-x64.zip` (app + official OpenConnect + Wintun +
+   license texts) and attaches it to the GitHub release on `v*` tags.
+4. Windows builds are unsigned — SmartScreen warning is expected; document
+   it (README already does). No installer automation yet: manual install =
+   unzip anywhere, run `rustyconnect.exe`, point Settings at bundled or
+   PATH `openconnect`/`gpclient`.
+5. `nix build` + the `nix-module` CI job must stay green; the
+   `rustyconnect-helper` workspace is built in CI
+   (`cargo build --release --manifest-path rustyconnect-helper/Cargo.toml`).
+6. Manual checklist above must be signed off before tagging — real VPN
+   behaviour is only verified by hand, and tunnel-touching items need the
+   failsafe rule.
 
 ## This dev box (Windows 11)
 
