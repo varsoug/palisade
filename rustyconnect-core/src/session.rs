@@ -359,12 +359,20 @@ async fn disconnect_cleanup(portal: &PortalConfig, bin: &std::path::Path) {
     {
         // The GP Connect 3.x `gpclient` CLI has no `disconnect` subcommand:
         // `connect` hands the tunnel to the GPConnect Windows service, which
-        // keeps it up after gpclient.exe exits. Restarting the service runs
-        // its own "VPN task cancelled" shutdown path, which restores routes
-        // and DNS — killing the child alone leaves the tunnel (and broken
-        // internet) behind.
+        // keeps it up after gpclient.exe exits. The clean way down is the
+        // service's own desktop IPC (`Disconnect` request); restarting the
+        // service is the fallback when IPC is unavailable — it runs the
+        // service's VPN-task cancellation and restores routes/DNS, while
+        // killing the child alone leaves the tunnel (and broken internet)
+        // behind.
         let _ = bin;
-        restart_gpconnect_service().await;
+        match crate::gpconnect::request_disconnect().await {
+            Ok(()) => tracing::info!("GPConnect service accepted disconnect"),
+            Err(e) => {
+                tracing::info!("GPConnect IPC disconnect failed ({e}); restarting service");
+                restart_gpconnect_service().await;
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -441,10 +449,16 @@ pub async fn clear_stale_session(portal: &PortalConfig, bin: &std::path::Path) {
         }
         tracing::info!("stale VPN session detected; cleaning up");
         kill_orphaned_backends().await;
-        // The tunnel lives in the GPConnect service, not in gpclient.exe, so
-        // a bare `disconnect` argument does not exist. A service restart is
-        // the only way to clear a tunnel left by a crashed GUI.
-        restart_gpconnect_service().await;
+        // The tunnel lives in the GPConnect service, not in gpclient.exe.
+        // Ask the service to disconnect through its desktop IPC first;
+        // restart the service only when IPC is unavailable.
+        match crate::gpconnect::request_disconnect().await {
+            Ok(()) => tracing::info!("stale session: service accepted disconnect"),
+            Err(e) => {
+                tracing::info!("stale session: IPC disconnect failed ({e}); restarting service");
+                restart_gpconnect_service().await;
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -794,8 +808,20 @@ fn process_line(line: &str, report: &Reporter, progress: &Arc<Mutex<Progress>>, 
             let report2 = report.clone();
             let progress2 = progress.clone();
             std::thread::spawn(move || {
+                #[cfg(windows)]
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok();
                 for _ in 0..30 {
-                    if let Some(ip) = tunnel_ip() {
+                    #[cfg(windows)]
+                    let ip = rt
+                        .as_ref()
+                        .and_then(|rt| rt.block_on(crate::gpconnect::tunnel_ipv4()).ok().flatten())
+                        .or_else(tunnel_ip);
+                    #[cfg(not(windows))]
+                    let ip = tunnel_ip();
+                    if let Some(ip) = ip {
                         let info = {
                             let mut p = progress2.lock().unwrap();
                             p.info.ip = ip;

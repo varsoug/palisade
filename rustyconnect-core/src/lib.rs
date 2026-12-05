@@ -6,6 +6,8 @@
 //! (`PortalConfig::password_storage`).
 
 mod config;
+#[cfg(windows)]
+pub mod gpconnect;
 pub mod netinfo;
 mod session;
 
