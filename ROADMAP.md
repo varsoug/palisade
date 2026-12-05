@@ -58,15 +58,15 @@ field; empty = normal portal flow. Future: auto-fallback — cache the
 gateway address from the portal's getconfig response and offer/auto-use
 it when the portal is unreachable.
 
-### ⬜ gp-protocol evaluation — **high priority**
+### ✅ gp-protocol evaluation — done, negative result
 
-`techneut92/gp-protocol` (Apache-2.0/MIT) is a native Rust GlobalProtect
-protocol implementation. Evaluate: can it replace the `gpclient`/`openconnect`
-child-process backends entirely (auth, HIP, tunnel)? If yes, it removes
-the external-binary dependency, the elevation dance and most parsing
-heuristics. **Study it before writing any protocol code ourselves**
-(see `docs/research-notes.md` hard rules). Deliverable: a short
-feasibility note + prototype branch, not a commitment.
+`techneut92/gp-protocol` turned out to be the GUI↔`gpservice` IPC schema,
+not a GlobalProtect wire implementation — it cannot replace the
+`gpclient`/`openconnect` backends (details in `docs/research-notes.md`).
+Also verified `kyaky/openprotect` still tunnels through libopenconnect via
+FFI (`gp-openconnect-sys`): no pure-Rust GP protocol implementation exists
+to adopt. The child-process backend architecture stays; "native protocol
+backend" moves to far-future research.
 
 ### ⬜ Release engineering
 
@@ -105,5 +105,6 @@ feasibility note + prototype branch, not a commitment.
 - **Multi-instance tunnels** — several portals connected at once
   (`connect -i work`). Requires reworking the single-`Session` architecture
   into per-tunnel sessions. Biggest architectural change on this list.
-- **Native protocol backend** — if gp-protocol proves out, a
-  `Backend::Native` variant that drops the external binary entirely.
+- **Native protocol backend** — research project: no pure-Rust GP wire
+  implementation exists today (gp-protocol is IPC, openprotect wraps
+  libopenconnect). Only revisit if one appears or we commit to writing it.

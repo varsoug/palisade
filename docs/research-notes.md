@@ -25,10 +25,21 @@ survey). Licensing decides what we may copy vs. only learn from.
   headless Okta (password, TOTP, push, SMS — no browser); multi-instance
   connects (`opc connect -i work`).
 
-### techneut92/gp-protocol
+### techneut92/gp-protocol — evaluated, NOT a VPN protocol (2026-12)
 
-Apache-2.0/MIT GlobalProtect protocol implementation — study before writing
-any protocol code ourselves.
+Correction: despite the name this crate is **not** a GlobalProtect wire
+implementation. It is the versioned IPC schema between the GP Client GUI
+and its privileged `gpservice` backend (loopback WebSocket / D-Bus):
+`WsRequest`/`WsEvent`, `ConnectRequest`, `VpnState`, etc. Useful only if we
+ever build a gpservice-style privileged-helper architecture — which is
+exactly what `rustyconnect-helper/` already is on Linux. It cannot replace
+the `gpclient`/`openconnect` child backends.
+
+Corollary (checked `kyaky/openprotect` crates): the only Rust GP clients
+(`openprotect`, `gpclient`) still delegate the tunnel to **libopenconnect
+via FFI** (`gp-openconnect-sys`). Nobody has a pure-Rust GP wire
+implementation — writing one ourselves remains a research project, not a
+feature.
 
 ## Study-only references (GPL — read, never copy)
 
