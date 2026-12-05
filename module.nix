@@ -1,7 +1,7 @@
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.services.palisade;
+  cfg = config.services.rustyconnect;
 
   portalType = lib.types.submodule {
     options = {
@@ -31,12 +31,12 @@ let
 
   # Spawns openconnect through sudo so the app itself runs unprivileged.
   # Only installed/used when allowedUsers is non-empty.
-  sudoWrapper = pkgs.writeShellScriptBin "palisade-openconnect" ''
+  sudoWrapper = pkgs.writeShellScriptBin "rustyconnect-openconnect" ''
     exec /run/wrappers/bin/sudo -n ${cfg.openconnectPackage}/bin/openconnect "$@"
   '';
 
   openconnectBin =
-    if cfg.allowedUsers != [] then "${sudoWrapper}/bin/palisade-openconnect" else "";
+    if cfg.allowedUsers != [] then "${sudoWrapper}/bin/rustyconnect-openconnect" else "";
 
   appConfig = {
     portals = map (p: {
@@ -52,14 +52,14 @@ let
   };
 in
 {
-  options.services.palisade = {
-    enable = lib.mkEnableOption "Palisade, an open-source GlobalProtect VPN GUI client";
+  options.services.rustyconnect = {
+    enable = lib.mkEnableOption "RustyConnect, an open-source GlobalProtect VPN GUI client";
 
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.callPackage ./nix/package.nix { };
       defaultText = lib.literalExpression "pkgs.callPackage ./nix/package.nix { }";
-      description = "The palisade package to install.";
+      description = "The rustyconnect package to install.";
     };
 
     openconnectPackage = lib.mkPackageOption pkgs "openconnect" { };
@@ -86,7 +86,7 @@ in
       default = [ ];
       description = ''
         Declaratively provisioned portals, written to
-        /etc/palisade/config.json. The app falls back to this file when the
+        /etc/rustyconnect/config.json. The app falls back to this file when the
         user has no config of their own. Passwords are never stored here —
         they live in the login keyring only.
       '';
@@ -111,6 +111,6 @@ in
       ];
     }) cfg.allowedUsers;
 
-    environment.etc."palisade/config.json".text = builtins.toJSON appConfig;
+    environment.etc."rustyconnect/config.json".text = builtins.toJSON appConfig;
   };
 }

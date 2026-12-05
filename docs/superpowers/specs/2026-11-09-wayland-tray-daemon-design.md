@@ -54,8 +54,8 @@ and tears down the VPN.
 
 ## Decisions
 
-- Add a new workspace binary `palisade-daemon` (`palisade-daemon/` crate) in
-  Rust, sharing `palisade-core` for `AppConfig`, `Session`, `ConnEvent`, and
+- Add a new workspace binary `rustyconnect-daemon` (`rustyconnect-daemon/` crate) in
+  Rust, sharing `rustyconnect-core` for `AppConfig`, `Session`, `ConnEvent`, and
   keyring helpers. No new heavy dependencies; IPC with serde_json over a
   Unix socket using existing deps or `tokio` already in the tree.
 - Daemon owns: `Session`, `AppConfig`, `TrayHandle`, current `ConnState`/logs,
@@ -70,14 +70,14 @@ and tears down the VPN.
   `Visible(false)` path remains.
 - On tray activation under Wayland, daemon reads
   `ksni::current_xdg_activation_token()` (with a short KDE retry), sets
-  `XDG_ACTIVATION_TOKEN` for a newly spawned `palisade` GUI process, and does
+  `XDG_ACTIVATION_TOKEN` for a newly spawned `rustyconnect` GUI process, and does
   not let `single_instance::claim()` kill the daemon — daemon and GUI use
   separate instance identities or the daemon holds a distinct lock.
 - Tray `Quit` tells daemon to disconnect, stop, and exit. Without a tray host,
   `closeToTray` is treated as unavailable: Close exits/disconnects normally.
-- The daemon socket is `$XDG_RUNTIME_DIR/palisade-daemon.sock`, `0600`, peer
+- The daemon socket is `$XDG_RUNTIME_DIR/rustyconnect-daemon.sock`, `0600`, peer
   UID checked with `SO_PEERCRED` (reusing the pattern from
-  `palisade-helper/src/main.rs`).
+  `rustyconnect-helper/src/main.rs`).
 - IPC messages carry no passwords: `connect` references a portal index, and
   the daemon reads the password from the OS keyring itself. OTP challenge text
   may be shown; only the user-entered code is sent back.
@@ -97,7 +97,7 @@ and tears down the VPN.
 
 ## What is left to the builder
 
-- Split `palisade-gui` state into a GUI-side client and daemon-side owner.
+- Split `rustyconnect-gui` state into a GUI-side client and daemon-side owner.
 - Define and implement the JSON IPC protocol and socket lifecycle.
 - Add the daemon crate to the workspace, packaging/dev shell entries, and
   autostart logic as needed.

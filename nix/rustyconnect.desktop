@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RustyConnect
+Comment=Open-source GlobalProtect VPN client
+Exec=@BIN@
+Icon=rustyconnect
+Terminal=false
+Categories=Network;VPN;
+Keywords=VPN;GlobalProtect;OpenConnect;

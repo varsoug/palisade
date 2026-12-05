@@ -1,6 +1,6 @@
 # Debian trixie / X11 deployment notes (battle-tested 2026-11-26)
 
-These are the practical gotchas found while bringing Palisade up on a
+These are the practical gotchas found while bringing RustyConnect up on a
 Butterbian 13 (Debian trixie) XFCE/X11 host with an AMD Radeon 780M against
 the `vpn.etsp.ru` GlobalProtect portal (backend: `gpclient`). The upstream
 README assumes NixOS first; this file is the non-NixOS field manual.
@@ -9,11 +9,11 @@ README assumes NixOS first; this file is the non-NixOS field manual.
 
 | Component | Version / path |
 |---|---|
-| `palisade` GUI | `~/.local/bin/palisade` (built from workspace root with `cargo build --release`) |
-| Privileged helper | `/usr/local/libexec/palisade-helper` (built via `palisade-helper/Cargo.toml`, installed by `packaging/linux/install-privilege-helper.sh`) |
-| Helper config | `/usr/local/etc/palisade-helper.json` |
-| polkit policy | `/usr/share/polkit-1/actions/com.palisade.vpn.policy` |
-| Per-user wrappers | `~/.local/bin/palisade-helper-client`, `gpclient`, `palisade-openconnect` (from `install-user-wrappers.sh`) |
+| `rustyconnect` GUI | `~/.local/bin/rustyconnect` (built from workspace root with `cargo build --release`) |
+| Privileged helper | `/usr/local/libexec/rustyconnect-helper` (built via `rustyconnect-helper/Cargo.toml`, installed by `packaging/linux/install-privilege-helper.sh`) |
+| Helper config | `/usr/local/etc/rustyconnect-helper.json` |
+| polkit policy | `/usr/share/polkit-1/actions/com.rustyconnect.vpn.policy` |
+| Per-user wrappers | `~/.local/bin/rustyconnect-helper-client`, `gpclient`, `rustyconnect-openconnect` (from `install-user-wrappers.sh`) |
 | Backend engine | `globalprotect-openconnect` **2.6.4** (`.deb` from yuezk releases; provides `/usr/bin/gpclient`, `/usr/bin/gpservice`, `/usr/bin/gpauth`) |
 | System openconnect | `openconnect 9.12` (`/usr/sbin/openconnect`), TUN kernel module present, `/dev/net/tun` available |
 
@@ -26,15 +26,15 @@ sudo apt install ./globalprotect-openconnect_2.6.4-1_amd64.deb
 # helper (absolute paths matter — pkexec resets cwd)
 pkexec sh "$PWD/packaging/linux/install-privilege-helper.sh" /usr/bin/gpclient /usr/sbin/openconnect
 sh "$PWD/packaging/linux/install-user-wrappers.sh"
-install -Dm755 target/release/palisade ~/.local/bin/palisade
+install -Dm755 target/release/rustyconnect ~/.local/bin/rustyconnect
 ```
 
 ## Gotcha 1: the system `gpclient` shadows the privileged wrapper
 
 `packaging/linux/install-user-wrappers.sh` puts a `gpclient` wrapper in
-`~/.local/bin` that forwards to `palisade-helper-client`. But the upstream
+`~/.local/bin` that forwards to `rustyconnect-helper-client`. But the upstream
 `.deb` also installs `/usr/bin/gpclient`, and on this host `/usr/bin` comes
-before `~/.local/bin` in `PATH`. Result: Palisade spawns the **unprivileged**
+before `~/.local/bin` in `PATH`. Result: RustyConnect spawns the **unprivileged**
 `/usr/bin/gpclient` directly; the tunnel authenticates fine but dies at:
 
 ```
@@ -48,7 +48,7 @@ openconnect_mainloop returned -5
 
 ```
 sudo mv /usr/bin/gpclient /usr/bin/gpclient.real
-sudo vi /usr/local/etc/palisade-helper.json   # gpclient_bin -> /usr/bin/gpclient.real
+sudo vi /usr/local/etc/rustyconnect-helper.json   # gpclient_bin -> /usr/bin/gpclient.real
 ```
 
 `which -a gpclient` must show only `~/.local/bin/gpclient`.
@@ -57,7 +57,7 @@ cannot use the user wrapper).
 
 ## Gotcha 2: forced `--hip` breaks the connection through the helper
 
-`palisade-core/src/session.rs` used to always append `--hip` for the
+`rustyconnect-core/src/session.rs` used to always append `--hip` for the
 `Backend::Gpclient` branch. `gpclient` then set `CSD_WRAPPER` to
 `/usr/libexec/gpclient/hipreport.sh`. When gpclient is launched by the root
 helper, that script runs as root and fails:
@@ -85,7 +85,7 @@ In practice: `tun0` is created, routes to `10.0.0.0/8` and `10.50.11.x` are
 installed, ICMP to corporate hosts works.
 
 **Fix applied locally:** removed `.arg("--hip")` from the `Backend::Gpclient`
-arm of `build_command()` in `palisade-core/src/session.rs` (backup at
+arm of `build_command()` in `rustyconnect-core/src/session.rs` (backup at
 `session.rs.bak`) and rebuilt. If HIP becomes necessary, restore the flag
 and fix the wrapper to call `/usr/bin/gpclient.real` as UID 1000 via
 `--hip-user 1000`, with a world-writable or root-owned log path.
@@ -95,20 +95,20 @@ and fix the wrapper to call `/usr/bin/gpclient.real` as UID 1000 via
 Always call the installer with an **absolute** script path:
 
 ```
-pkexec sh "/media/oleg/Local Disk/Coding Projects/Palisade/packaging/linux/install-privilege-helper.sh" ...
+pkexec sh "/media/oleg/Local Disk/Coding Projects/RustyConnect/packaging/linux/install-privilege-helper.sh" ...
 ```
 
 `pkexec sh install-privilege-helper.sh` fails with "cannot open ...: No such
 file". The helper receives the socket path as argv[1] from the GUI
-(`/run/user/1000/palisade-helper.sock`), so a missing `XDG_RUNTIME_DIR` in the
+(`/run/user/1000/rustyconnect-helper.sock`), so a missing `XDG_RUNTIME_DIR` in the
 pkexec environment is not fatal — but the GUI logs
 "privileged helper did not create its socket" if a stale helper from a
 previous instance still owns the path. Stopping/restarting the GUI cleans
 this up (the helper self-terminates ~20 s after its parent GUI exits).
 
-## Gotcha 4: `pkill -f '/home/oleg/.local/bin/palisade'` kills the calling shell
+## Gotcha 4: `pkill -f '/home/oleg/.local/bin/rustyconnect'` kills the calling shell
 
-The pattern matches the shell's own command line. Use `pkill -x palisade`
+The pattern matches the shell's own command line. Use `pkill -x rustyconnect`
 or resolve the exact PID before restarting the app from a script.
 
 ## Verified end state (2026-11-26)

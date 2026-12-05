@@ -1,0 +1,5 @@
+IDI_ICON1 ICON "../assets/rustyconnect-icon.ico"
+IDI_TRAY_IDLE_LIGHT ICON "../assets/tray-idle-light.ico"
+IDI_TRAY_IDLE_DARK ICON "../assets/tray-idle-dark.ico"
+IDI_TRAY_CONNECTED_LIGHT ICON "../assets/tray-connected-light.ico"
+IDI_TRAY_CONNECTED_DARK ICON "../assets/tray-connected-dark.ico"

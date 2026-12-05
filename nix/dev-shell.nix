@@ -42,6 +42,6 @@ mkShell {
   ];
 
   shellHook = ''
-    echo "palisade dev shell — cargo build / cargo clippy --all-targets -- -D warnings / cargo test"
+    echo "rustyconnect dev shell — cargo build / cargo clippy --all-targets -- -D warnings / cargo test"
   '';
 }

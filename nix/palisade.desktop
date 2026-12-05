@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Palisade
-Comment=Open-source GlobalProtect VPN client
-Exec=@BIN@
-Icon=palisade
-Terminal=false
-Categories=Network;VPN;
-Keywords=VPN;GlobalProtect;OpenConnect;

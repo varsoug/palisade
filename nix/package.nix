@@ -21,7 +21,7 @@
 }:
 
 rustPlatform.buildRustPackage rec {
-  pname = "palisade";
+  pname = "rustyconnect";
   version = "0.1.0";
 
   src = lib.cleanSourceWith {
@@ -60,20 +60,20 @@ rustPlatform.buildRustPackage rec {
   ];
 
   postInstall = ''
-    wrapProgram $out/bin/palisade \
+    wrapProgram $out/bin/rustyconnect \
       --prefix PATH : ${lib.makeBinPath [ openconnect ]} \
       --prefix LD_LIBRARY_PATH : $runtimeLibs
 
     mkdir -p $out/share/applications
-    substitute ${./palisade.desktop} $out/share/applications/palisade.desktop \
-      --replace-fail @BIN@ $out/bin/palisade
+    substitute ${./rustyconnect.desktop} $out/share/applications/rustyconnect.desktop \
+      --replace-fail @BIN@ $out/bin/rustyconnect
   '';
 
   meta = {
     description = "Open-source GUI client for Palo Alto GlobalProtect VPN (wraps openconnect)";
-    homepage = "https://github.com/varsoug/Palisade";
+    homepage = "https://github.com/varsoug/RustyConnect";
     license = lib.licenses.gpl3Plus;
-    mainProgram = "palisade";
+    mainProgram = "rustyconnect";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }
