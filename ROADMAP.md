@@ -77,9 +77,9 @@ backend" moves to far-future research.
 - ⬜ Remaining: sign off the manual checklist (needs a HIP portal for the
   HIP item and failsafe-armed live tests), first `v0.1.0` tag, installer
   story or documented manual install (manual install already documented).
-- ⬜ Linux tray timing — close-to-tray currently degrades to quit on
-  Linux; decide whether it blocks 1.0 or lands in post-1.0 with
-  StatusNotifierItem.
+- ✅ Linux tray timing — decided: **post-1.0**. Windows is the primary
+  target; close-to-tray degrades to quit on Linux until
+  StatusNotifierItem lands (already in Post-1.0 backlog).
 
 ## Post-1.0 backlog
 
