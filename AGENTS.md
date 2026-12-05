@@ -163,6 +163,11 @@ the rustup binary does NOT run (NixOS); use the dev shell.
 - Keep all `tracing` debug/instrumentation logging in place until the final
   release — the user asked for it to stay while the app is still being
   tested. Do not strip `tracing::info!`/`warn!` lines as "cleanup".
+- **The corporate portal blocks AI agents/dev tools on this machine** (Devin
+  and similar services) — a real connect test can cut the agent's own
+  connection. Any test that can drop or alter the tunnel MUST run under a
+  timed failsafe that restores connectivity (see "Safety rule" in
+  `docs/workflow.md`). Prefer tests that never touch the live tunnel.
 
 ## Deployment
 

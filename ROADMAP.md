@@ -8,18 +8,17 @@ feature survey these came from). Status legend: ✅ done · 🔨 in progress ·
 
 Everything below should land (or be consciously deferred) before tagging v1.
 
-### 🔨 Uncommitted work — commit first
+### ✅ Config migration Palisade → RustyConnect — done
 
-The CPUI rewrite, RustyConnect rename, tray rework, theme-aware icons and
-reconnect-on-wake are all uncommitted. Land them as a series of focused
-commits before new features.
-
-### ⬜ Config migration Palisade → RustyConnect
-
-`ProjectDirs` moved the config dir; users upgrading lose portals/settings.
-On first run, if the new config is missing, import the legacy
-`%APPDATA%\Palisade\palisade\config\config.json` (and the older
-`config.json` sibling). Windows-first; check other platforms' old paths too.
+`AppConfig::load()` now: (1) adopts a whole pre-rename config when the new
+path is missing (writes it to the new location, old files kept); (2) when a
+fresh new config exists but has no portals, merges portals/`last_portal`
+from the first legacy file that has them (new settings win). Legacy paths:
+`PALISADE_CONFIG` env, `%APPDATA%\Palisade\palisade\config\config.json`, and
+the older flat `%APPDATA%\Palisade\palisade\config.json`. Keyring reads fall
+back to the `palisade` service; `delete_password` clears both. Windows
+autostart migrates the `Palisade` Run value to `RustyConnect` on next apply.
+Verified live: ETSP portal adopted from the flat legacy file.
 
 ### ⬜ Wintun / stale-session cleanup on startup — **mandatory**
 

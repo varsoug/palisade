@@ -71,6 +71,9 @@ mod windows {
 
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE: &str = "RustyConnect";
+    /// Pre-rename value name; removed on the next `apply` so a stale entry
+    /// pointing at the old `palisade.exe` path cannot linger.
+    const LEGACY_VALUE: &str = "Palisade";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     /// Full path: RustyConnect runs elevated, and a bare `reg` is looked up in
@@ -116,20 +119,32 @@ mod windows {
             "add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &data, "/f",
         ])
         .map_err(|e| format!("could not run reg.exe: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
+        if !out.status.success() {
+            return Err(format!(
                 "could not write autostart entry: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            ))
+            ));
         }
+        // Migration: drop the pre-rename `Palisade` value (it points at the
+        // old exe path). Best-effort — failure must not fail the apply.
+        if is_enabled_legacy() {
+            let _ = reg(&["delete", RUN_KEY, "/v", LEGACY_VALUE, "/f"]);
+        }
+        Ok(())
     }
 
-    /// Whether the `Run` value currently exists.
-    pub fn is_enabled() -> bool {
-        reg(&["query", RUN_KEY, "/v", VALUE])
+    fn is_enabled_legacy() -> bool {
+        reg(&["query", RUN_KEY, "/v", LEGACY_VALUE])
             .map(|o| o.status.success())
             .unwrap_or(false)
+    }
+
+    /// Whether the `Run` value currently exists (either the current or the
+    /// pre-rename name, so a not-yet-migrated install still reports enabled).
+    pub fn is_enabled() -> bool {
+        is_enabled_legacy()
+            || reg(&["query", RUN_KEY, "/v", VALUE])
+                .map(|o| o.status.success())
+                .unwrap_or(false)
     }
 }

@@ -41,9 +41,37 @@ RUSTYCONNECT_NO_ELEVATE=1 ./target/debug/rustyconnect.exe
 - Session output is also shown live in the app's Log tab and written to
   per-session files under the log dir (Settings → Log directory).
 
+## Safety rule: the corporate portal blocks AI agents/dev tools
+
+This dev box is a normal machine — but the corporate GlobalProtect portal
+**blocks connectivity to AI coding agents and AI-assisted dev environments**
+(Devin, and similar services). Any test that actually connects through the
+portal (or otherwise drops/alters the live tunnel, e.g. GPConnect service
+restarts, route changes, `taskkill` of VPN processes) can cut the agent off
+mid-task — for ANY AI agent or AI dev tool working on this repo, not just
+one vendor.
+
+- **Never run a real connect to the portal unattended.** If a task genuinely
+  requires it, first arm a failsafe that tears the tunnel down after a
+  bounded time, e.g.:
+
+  ```sh
+  # restore connectivity N seconds from now, whatever happens
+  (sleep 120 && net stop GPConnect && net start GPConnect) &
+  ```
+
+  or a scheduled `schtasks`/`timeout`-guarded `gpclient disconnect` /
+  `openconnect` cleanup. Pick the timeout to fit the task.
+- Prefer tests that do NOT touch the live tunnel at all: unit tests,
+  `--help` runs, dry-run command building, config/keyring paths, UI with
+  `RUSTYCONNECT_NO_ELEVATE=1`.
+- If connectivity is lost anyway: the failsafe (or the user) restores it —
+  do not keep retrying connects.
+
 ## Testing checklist (manual, before release)
 
-Real connectivity is only verified by hand — keep this list current:
+Real connectivity is only verified by hand — keep this list current, and run
+each item under the watchdog rule above:
 
 - [ ] Connect/disconnect to `vpn.etsp.ru` (gpclient backend) — tunnel IP
       appears, `ipconfig /all` shows the GP adapter.

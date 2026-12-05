@@ -196,11 +196,73 @@ impl AppConfig {
             .map(|d| d.config_dir().join("config.json"))
     }
 
+    /// Config locations used before the Palisade → RustyConnect rename, in
+    /// priority order. `PALISADE_CONFIG` is the old env override.
+    fn legacy_config_paths() -> Vec<PathBuf> {
+        // An explicit override replaces the whole search, like
+        // `RUSTYCONNECT_CONFIG` does for the current path.
+        if let Some(p) = std::env::var_os("PALISADE_CONFIG") {
+            return vec![PathBuf::from(p)];
+        }
+        let mut paths = Vec::new();
+        if let Some(d) = ProjectDirs::from("com", "Palisade", "palisade") {
+            let dir = d.config_dir();
+            paths.push(dir.join("config.json"));
+            // Older builds kept a flat config.json next to the config dir.
+            if let Some(parent) = dir.parent() {
+                paths.push(parent.join("config.json"));
+            }
+        }
+        paths
+    }
+
     pub fn load() -> Self {
-        let user = Self::config_path()
+        let user: Option<AppConfig> = Self::config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok());
-        if let Some(cfg) = user {
+        if let Some(mut cfg) = user {
+            // A fresh post-rename config can exist (created on first launch)
+            // while the user's portals still live only in the pre-rename
+            // files. Adopt them once, keeping the new file's settings.
+            if cfg.portals.is_empty() && cfg.last_portal.is_none() {
+                for path in Self::legacy_config_paths() {
+                    let Some(legacy) = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
+                    else {
+                        continue;
+                    };
+                    if legacy.portals.is_empty() {
+                        continue;
+                    }
+                    tracing::info!(
+                        "adopting {} portal(s) from {}",
+                        legacy.portals.len(),
+                        path.display()
+                    );
+                    cfg.portals = legacy.portals;
+                    cfg.last_portal = legacy.last_portal;
+                    if let Err(e) = cfg.save() {
+                        tracing::warn!("portal migration save failed: {e}");
+                    }
+                    break;
+                }
+            }
+            return cfg;
+        }
+        // Pre-rename config: adopt it and write it to the new location so the
+        // migration happens exactly once. The old files are left in place.
+        for path in Self::legacy_config_paths() {
+            let Some(cfg) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
+            else {
+                continue;
+            };
+            tracing::info!("migrating config from {}", path.display());
+            if let Err(e) = cfg.save() {
+                tracing::warn!("config migration save failed: {e}");
+            }
             return cfg;
         }
         // System-wide fallback (written by the NixOS module): only used when
@@ -233,6 +295,11 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// `AppConfig::load` reads process env vars; tests that set them must not
+    /// run concurrently.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn roundtrip() {
@@ -296,6 +363,7 @@ mod tests {
         // Point XDG_CONFIG_HOME at an empty dir so the test is independent of
         // the machine's real config (and of /etc/rustyconnect provisioned by the
         // NixOS module, which load() may legitimately pick up).
+        let _env = ENV_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join("rustyconnect-test-empty-config");
         std::fs::create_dir_all(&tmp).unwrap();
         // SAFETY: tests run single-threaded per process; we only read the var
@@ -303,6 +371,60 @@ mod tests {
         unsafe { std::env::set_var("RUSTYCONNECT_CONFIG", tmp.join("nope.json")) };
         unsafe { std::env::set_var("RUSTYCONNECT_SYSTEM_CONFIG", tmp.join("nope.json")) };
         unsafe { std::env::set_var("GPCONNECT_SYSTEM_CONFIG", tmp.join("nope.json")) };
+        // Point the legacy lookup at nothing too, or a real pre-rename config
+        // on the dev machine would be adopted by this test.
+        unsafe { std::env::set_var("PALISADE_CONFIG", tmp.join("nope.json")) };
         assert_eq!(AppConfig::load(), AppConfig::default());
+    }
+
+    #[test]
+    fn legacy_config_is_adopted_and_saved_to_new_path() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join("rustyconnect-test-legacy-config");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let new_path = tmp.join("new").join("config.json");
+        let old_path = tmp.join("old.json");
+        std::fs::write(
+            &old_path,
+            r#"{"portals":[{"name":"ETSP","portal":"vpn.etsp.ru","username":"u","auth":"Password"}],"last_portal":0}"#,
+        )
+        .unwrap();
+        // SAFETY: same single-threaded-per-process caveat as above.
+        unsafe { std::env::set_var("RUSTYCONNECT_CONFIG", &new_path) };
+        unsafe { std::env::set_var("PALISADE_CONFIG", &old_path) };
+        unsafe { std::env::set_var("RUSTYCONNECT_SYSTEM_CONFIG", tmp.join("nope.json")) };
+        let cfg = AppConfig::load();
+        assert_eq!(cfg.portals.len(), 1);
+        assert_eq!(cfg.portals[0].portal, "vpn.etsp.ru");
+        // Migration writes the config to the new location; the old file stays.
+        assert!(new_path.exists());
+        assert!(old_path.exists());
+    }
+
+    #[test]
+    fn legacy_portals_adopted_into_empty_new_config() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join("rustyconnect-test-merge-config");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let new_path = tmp.join("config.json");
+        let old_path = tmp.join("old.json");
+        // New config: customized settings, but no portals yet.
+        std::fs::write(&new_path, r#"{"portals":[],"settings":{"theme":"Dark"}}"#).unwrap();
+        std::fs::write(
+            &old_path,
+            r#"{"portals":[{"name":"ETSP","portal":"vpn.etsp.ru","username":"u","auth":"Password"}],"last_portal":0}"#,
+        )
+        .unwrap();
+        unsafe { std::env::set_var("RUSTYCONNECT_CONFIG", &new_path) };
+        unsafe { std::env::set_var("PALISADE_CONFIG", &old_path) };
+        unsafe { std::env::set_var("RUSTYCONNECT_SYSTEM_CONFIG", tmp.join("nope.json")) };
+        let cfg = AppConfig::load();
+        assert_eq!(cfg.portals.len(), 1);
+        assert_eq!(cfg.portals[0].portal, "vpn.etsp.ru");
+        // New file's settings win; portals were merged in and persisted.
+        assert_eq!(cfg.settings.theme, Theme::Dark);
+        let saved: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&new_path).unwrap()).unwrap();
+        assert_eq!(saved.portals.len(), 1);
     }
 }
