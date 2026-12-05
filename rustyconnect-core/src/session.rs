@@ -302,9 +302,9 @@ async fn worker_loop(
                 openconnect_bin: bin,
             } => {
                 report.set(ConnState::Connecting);
-                if !stale_cleared && portal.backend == crate::Backend::Gpclient {
+                if !stale_cleared {
                     stale_cleared = true;
-                    clear_stale_session(&bin).await;
+                    clear_stale_session(&portal, &bin).await;
                 }
                 openconnect_bin = bin.clone();
                 active = Some(portal.clone());
@@ -423,20 +423,32 @@ async fn run_disconnect(bin: &std::path::Path) -> Option<io::Result<std::process
 
 /// Tear down a VPN session left behind by a previous run.
 ///
-/// A killed GUI leaves `gpclient` running as root with the tunnel up, which
-/// makes every later connect fail with "another instance". Called at startup
-/// before the first connect uses `bin`.
-pub async fn clear_stale_session(bin: &std::path::Path) {
+/// A killed GUI can leave `gpclient`/`openconnect` running with the tunnel
+/// up, which makes every later connect fail with "another instance". Called
+/// once before the first connect. Cheap no-op when nothing stale exists.
+pub async fn clear_stale_session(portal: &PortalConfig, bin: &std::path::Path) {
     #[cfg(windows)]
     {
+        let _ = (portal, bin);
+        if !stale_session_present() {
+            tracing::info!("no stale VPN session detected; skipping cleanup");
+            return;
+        }
+        tracing::info!("stale VPN session detected; cleaning up");
+        kill_orphaned_backends().await;
         // The tunnel lives in the GPConnect service, not in gpclient.exe, so
         // a bare `disconnect` argument does not exist. A service restart is
         // the only way to clear a tunnel left by a crashed GUI.
-        let _ = bin;
         restart_gpconnect_service().await;
     }
     #[cfg(not(windows))]
     {
+        // Only gpclient has a `disconnect` subcommand; an orphaned
+        // openconnect child is already covered by kill_on_drop semantics
+        // being absent — there is no supported teardown for it here.
+        if portal.backend != crate::Backend::Gpclient {
+            return;
+        }
         let Some(output) = run_disconnect(bin).await else {
             tracing::info!("startup cleanup timed out after 15s; continuing");
             return;
@@ -449,6 +461,63 @@ pub async fn clear_stale_session(bin: &std::path::Path) {
                 }
             }
             Err(e) => tracing::info!("startup cleanup skipped: {e}"),
+        }
+    }
+}
+
+/// Does evidence of a leftover VPN session exist? A VPN-ish adapter holding
+/// an IPv4 address (tunnel up) or a stray backend process. Deliberately
+/// heuristic — a false positive only costs one service restart before a
+/// connect that would have conflicted anyway.
+#[cfg(windows)]
+fn stale_session_present() -> bool {
+    tunnel_ip().is_some() || process_running("gpclient.exe") || process_running("openconnect.exe")
+}
+
+/// Is `image` (e.g. "openconnect.exe") present in `tasklist` output?
+#[cfg(windows)]
+fn tasklist_has(text: &str, image: &str) -> bool {
+    let needle = image.to_ascii_lowercase();
+    text.lines()
+        .any(|l| l.to_ascii_lowercase().contains(&needle))
+}
+
+#[cfg(windows)]
+fn process_running(image: &str) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
+        .output()
+        .ok();
+    match out {
+        Some(o) => tasklist_has(&String::from_utf8_lossy(&o.stdout), image),
+        None => false,
+    }
+}
+
+/// Kill stray backend processes left by a crashed/killed GUI. Runs before
+/// the service restart so nothing resurrects the session mid-teardown.
+#[cfg(windows)]
+async fn kill_orphaned_backends() {
+    for image in ["openconnect.exe", "gpclient.exe"] {
+        if !process_running(image) {
+            continue;
+        }
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/IM", image]).kill_on_drop(true);
+        hide_console(&mut cmd);
+        match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let err = String::from_utf8_lossy(&out.stderr);
+                tracing::info!(
+                    "taskkill {image}: {:?} {}{}",
+                    out.status,
+                    text.trim(),
+                    err.trim()
+                );
+            }
+            Ok(Err(e)) => tracing::info!("taskkill {image} failed to run: {e}"),
+            Err(_) => tracing::info!("taskkill {image} timed out; continuing"),
         }
     }
 }
@@ -776,12 +845,21 @@ fn tunnel_ip() -> Option<String> {
         .arg("/all")
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    parse_tunnel_ip(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// First IPv4 address found under a VPN-ish adapter section of
+/// `ipconfig /all` output (Palo Alto/GlobalProtect/Wintun/PPP/VPN/Tunnel,
+/// including Russian "адаптер" headers).
+#[cfg(windows)]
+fn parse_tunnel_ip(text: &str) -> Option<String> {
+    // ipconfig /all puts a blank line between the adapter header and its
+    // fields, so blank lines must NOT end the section — only the next
+    // adapter header does.
     let mut section_is_vpn = false;
     for line in text.lines() {
         let t = line.trim();
         if t.is_empty() {
-            section_is_vpn = false;
             continue;
         }
         let lower = t.to_lowercase();
@@ -794,6 +872,8 @@ fn tunnel_ip() -> Option<String> {
                 "gp connect",
                 "gp virtual",
                 "wintun",
+                "tap-windows",
+                "openconnect",
                 "ppp",
                 "vpn",
                 "tunnel",
@@ -1379,6 +1459,41 @@ mod tests {
             "[2026-11-04T20:58:17Z ERROR] Error: Another instance of the client is already running";
         assert!(is_already_running(line));
         assert!(!is_already_running("Connected to VPN, pipe_fd: 14"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_tunnel_ip_finds_vpn_adapter_address() {
+        let ipconfig = r#"
+Ethernet adapter Ethernet0:
+
+   Connection-specific DNS Suffix  . : home
+   IPv4 Address. . . . . . . . . . . : 192.168.1.10
+
+PPP adapter GP Connect Tunnel:
+
+   IPv4 Address. . . . . . . . . . . : 10.50.11.7
+   Subnet Mask . . . . . . . . . . . : 255.255.255.255
+"#;
+        assert_eq!(parse_tunnel_ip(ipconfig).as_deref(), Some("10.50.11.7"));
+        // Russian Windows header wording.
+        let ru = "Адаптер PPP PPP-адаптер:\n\n   IPv4-адрес. . . . . . . . . . : 10.0.0.2\n";
+        assert_eq!(parse_tunnel_ip(ru).as_deref(), Some("10.0.0.2"));
+        // No VPN adapter -> None (the stale-session fast path).
+        let plain = "Ethernet adapter Ethernet0:\n\n   IPv4 Address. . . : 192.168.1.10\n";
+        assert_eq!(parse_tunnel_ip(plain), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tasklist_matching_ignores_other_images() {
+        let out = "openconnect.exe              1234 Console                    1     12,345 K\nnotopenconnect.exe         55 Console                    1      1,000 K\n";
+        assert!(tasklist_has(out, "openconnect.exe"));
+        assert!(!tasklist_has(out, "gpclient.exe"));
+        assert!(tasklist_has(
+            "gpclient.exe   42 Console  1  5,000 K",
+            "gpclient.exe"
+        ));
     }
 
     #[test]

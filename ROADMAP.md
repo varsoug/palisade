@@ -20,15 +20,19 @@ back to the `palisade` service; `delete_password` clears both. Windows
 autostart migrates the `Palisade` Run value to `RustyConnect` on next apply.
 Verified live: ETSP portal adopted from the flat legacy file.
 
-### ⬜ Wintun / stale-session cleanup on startup — **mandatory**
+### 🔨 Wintun / stale-session cleanup — code done, live check pending
 
-A killed GUI leaves the Wintun adapter, routes and DNS broken (the
-GPConnect-service restart covers graceful quits only). On startup, before
-any connect: detect a stale `GPConnect` tunnel / orphaned `gpclient` /
-dangling Wintun adapter and clean it — reuse `clear_stale_session` +
-`restart_gpconnect_service`, extended to cover the case where the service
-itself is wedged. Must be safe when no stale session exists (no-op fast
-path). This is the #1 "broken internet after crash" fix.
+`clear_stale_session(portal, bin)` now runs once before the first connect
+(any backend). Windows: `stale_session_present()` fast-path — VPN-ish
+adapter with an IPv4 (`ipconfig /all` parse) or a stray `gpclient.exe`/
+`openconnect.exe` (`tasklist`) — skips the GPConnect service restart
+entirely when nothing is stale; otherwise `taskkill /F` on orphaned
+backends then `restart_gpconnect_service()`. Unix unchanged: gpclient
+`disconnect` only. Also fixed `parse_tunnel_ip`: ipconfig puts a blank
+line after each adapter header, so the old parser never matched — the
+tunnel IP lookup was silently dead. Live verification (kill GUI mid-
+tunnel → restart → connect) stays on the manual checklist; do NOT run it
+unattended — the portal blocks AI agents (see docs/workflow.md).
 
 ### ⬜ Per-portal HIP report option — **designed, needs UI**
 
