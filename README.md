@@ -108,7 +108,7 @@ input handle (gpclient's prompt library refuses `--passwd-on-stdin`).
 The backend is per portal (portal editor → **Backend**). Binary paths come from
 Settings → **openconnect binary** / **gpclient binary**; each empty field means
 "use the bundled copy, else find that backend's binary on `PATH`". The bundled
-copy is `<name>\<name>.exe` next to `palisade.exe` and exists only on Windows:
+copy is `<name>\<name>.exe` next to `rustyconnect.exe` and exists only on Windows:
 the release zip (`.github/workflows/release.yml`, run on `v*` tags or by hand)
 ships the official OpenConnect build in `openconnect\`. A path in **openconnect binary** is never used for a gpclient
 portal. The NixOS module points `openconnect_bin` at a sudo wrapper when
@@ -175,34 +175,12 @@ cargo build --release --target x86_64-pc-windows-msvc
 OpenConnect on Windows needs a TUN/TAP driver; see the OpenConnect
 documentation. Builds are unsigned — expect SmartScreen warnings.
 
-## 🗺️ Roadmap: Slint UI
+## 🗺️ Roadmap
 
-The egui frontend is being replaced by [Slint](https://slint.dev): declarative
-`.slint` files plus a thin Rust bridge. `palisade-core` stays the source of
-truth (config, keyring, session, connection state); only `palisade-gui`
-changes.
-
-- **Starting point:** branch `sdd/slint-client` (`ui/*.slint`, `src/bridge.rs`,
-  design spec in `docs/superpowers/specs/2026-11-23-slint-client-design.md`).
-  It predates the Windows work on `main`, so port it onto `main` rather than
-  merging the branch.
-- **Mockups:** `docs/design-mockups/` (16 screens, `contact-sheet.png`, HTML
-  prototype in `app/index.html`). Build the UI from them, with three
-  deliberate deviations:
-  1. **Name:** the mockups say "GPConnect"; the window and tray say
-     "Palisade".
-  2. **Connected screen:** below the mockup's Portal / Username / Tunnel IP
-     rows, add a collapsible **Connection details** block: split/full mode,
-     routes, gateway, transport, DNS, traffic, subnet-conflict and WSL
-     warnings, and a **Copy** button (data: `TunnelInfo` + `netinfo::NetInfo`).
-  3. **Settings:** add the gpclient toggles that the mockup lacks:
-     "Ignore TLS certificate errors" (`gpclient_ignore_tls_errors`) and
-     "Submit HIP report" (`gpclient_hip`).
-- **Keep:** Windows tray, self-elevation, single instance, HKCU autostart,
-  backends next to the exe, close-to-tray, password/OTP dialogs, keyring-only
-  secrets.
-- **Done when:** feature parity with the egui UI, egui removed, Windows and
-  Linux/Nix CI green, Windows release zip still builds.
+See [`ROADMAP.md`](ROADMAP.md) for the release plan. Notable pending UI work:
+the connection-details panel (split/full tunnel, routes, DNS, traffic — the
+`netinfo` probes already exist in `rustyconnect-core`) is not yet ported to
+the CPUI frontend.
 
 ## 🤝 Contributing
 

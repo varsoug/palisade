@@ -135,8 +135,8 @@ const PS_PROBE: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $a = $null
-if ($env:PALISADE_TUNNEL_IP) {
-  $a = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $env:PALISADE_TUNNEL_IP | Select-Object -First 1
+if ($env:RUSTYCONNECT_TUNNEL_IP) {
+  $a = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $env:RUSTYCONNECT_TUNNEL_IP | Select-Object -First 1
 }
 if (-not $a) {
   $ad = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'Wintun|TAP-Windows|OpenConnect' } | Select-Object -First 1
@@ -161,8 +161,8 @@ $o = [ordered]@{
       $_.InterfaceIndex -ne $i -and $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*'
     } | ForEach-Object { [ordered]@{ interface = [string]$_.InterfaceAlias; cidr = "$($_.IPAddress)/$($_.PrefixLength)" } })
 }
-if ($env:PALISADE_GATEWAY_IP) {
-  $r = Find-NetRoute -RemoteIPAddress $env:PALISADE_GATEWAY_IP | Where-Object { $_.IPAddress } | Select-Object -First 1
+if ($env:RUSTYCONNECT_GATEWAY_IP) {
+  $r = Find-NetRoute -RemoteIPAddress $env:RUSTYCONNECT_GATEWAY_IP | Where-Object { $_.IPAddress } | Select-Object -First 1
   if ($r) { $o.local_ip = [string]$r.IPAddress; $o.local_interface = [string]$r.InterfaceAlias }
 }
 $o | ConvertTo-Json -Compress -Depth 4
@@ -172,7 +172,7 @@ $o | ConvertTo-Json -Compress -Depth 4
 fn probe_os(tunnel_ip: &str, gateway_ip: &str) -> Option<NetInfo> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // Full path: Palisade runs elevated.
+    // Full path: RustyConnect runs elevated.
     let ps = std::path::PathBuf::from(
         std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
     )
@@ -180,8 +180,8 @@ fn probe_os(tunnel_ip: &str, gateway_ip: &str) -> Option<NetInfo> {
     let out = std::process::Command::new(ps)
         .args(["-NoProfile", "-NonInteractive", "-Command", PS_PROBE])
         // Passed as env vars, never spliced into the script text.
-        .env("PALISADE_TUNNEL_IP", tunnel_ip)
-        .env("PALISADE_GATEWAY_IP", gateway_ip)
+        .env("RUSTYCONNECT_TUNNEL_IP", tunnel_ip)
+        .env("RUSTYCONNECT_GATEWAY_IP", gateway_ip)
         .stdin(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()

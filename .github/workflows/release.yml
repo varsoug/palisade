@@ -18,7 +18,7 @@ env:
 
 jobs:
   windows-zip:
-    name: palisade-windows-x64.zip
+    name: rustyconnect-windows-x64.zip
     runs-on: windows-latest
     defaults:
       run:
@@ -42,23 +42,23 @@ jobs:
 
       - name: Assemble zip
         run: |
-          d=dist/Palisade
+          d=dist/RustyConnect
           mkdir -p "$d/licenses"
-          cp target/release/palisade.exe "$d/"
+          cp target/release/rustyconnect.exe "$d/"
           cp -r oc "$d/openconnect"
           cp packaging/windows/THIRD-PARTY.txt "$d/"
-          curl -fsSL -o "$d/licenses/Palisade-GPL-3.0.txt" https://www.gnu.org/licenses/gpl-3.0.txt
+          curl -fsSL -o "$d/licenses/RustyConnect-GPL-3.0.txt" https://www.gnu.org/licenses/gpl-3.0.txt
           curl -fsSL -o "$d/licenses/OpenConnect-LGPL-2.1.txt" "https://gitlab.com/openconnect/openconnect/-/raw/${OPENCONNECT_VERSION}/COPYING.LGPL"
           curl -fsSL -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
           echo "${WINTUN_SHA256}  wintun.zip" | sha256sum -c -
           7z e -y -o"$d/licenses" wintun.zip wintun/LICENSE.txt > /dev/null
           mv "$d/licenses/LICENSE.txt" "$d/licenses/Wintun.txt"
-          (cd dist && 7z a -tzip ../palisade-windows-x64.zip Palisade > /dev/null)
+          (cd dist && 7z a -tzip ../rustyconnect-windows-x64.zip RustyConnect > /dev/null)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: palisade-windows-x64
-          path: palisade-windows-x64.zip
+          name: rustyconnect-windows-x64
+          path: rustyconnect-windows-x64.zip
 
   # Separate job so write access never coexists with PR-controlled build
   # scripts (cargo build runs build.rs from the checked-out code).
@@ -72,11 +72,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: palisade-windows-x64
+          name: rustyconnect-windows-x64
       - name: Attach to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release upload "$GITHUB_REF_NAME" palisade-windows-x64.zip --clobber \
-            || gh release create "$GITHUB_REF_NAME" palisade-windows-x64.zip --generate-notes
+          gh release upload "$GITHUB_REF_NAME" rustyconnect-windows-x64.zip --clobber \
+            || gh release create "$GITHUB_REF_NAME" rustyconnect-windows-x64.zip --generate-notes

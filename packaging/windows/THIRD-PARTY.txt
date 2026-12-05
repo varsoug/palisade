@@ -1,9 +1,9 @@
-Palisade for Windows: bundled third-party software
-==================================================
+RustyConnect for Windows: bundled third-party software
+=======================================================
 
-palisade.exe
-    Palisade, GPL-3.0-or-later. Source: https://github.com/varsoug/palisade
-    License text: licenses/Palisade-GPL-3.0.txt
+rustyconnect.exe
+    RustyConnect, GPL-3.0-or-later. Source: https://github.com/varsoug/rustyconnect
+    License text: licenses/RustyConnect-GPL-3.0.txt
 
 openconnect\
     The unmodified official OpenConnect Windows build (MinGW64/GnuTLS
