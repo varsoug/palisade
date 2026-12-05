@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["palisade-core", "palisade-gui"]
+members = ["rustyconnect-core", "rustyconnect-gui"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/varsoug/palisade"
+repository = "https://github.com/varsoug/rustyconnect"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

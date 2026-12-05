@@ -2,9 +2,9 @@
 
 ## Intent
 
-Make the declarative `services.palisade` configuration on NixOS match the
+Make the declarative `services.rustyconnect` configuration on NixOS match the
 configuration model the app actually reads, so users can select a backend and
-set the relevant behaviour without hand-editing `~/.config/palisade/config.json`.
+set the relevant behaviour without hand-editing `~/.config/rustyconnect/config.json`.
 
 This is the first Linux/NixOS improvement. The privileged helper, its polkit
 policy, and the non-NixOS install scripts are out of scope.
@@ -12,7 +12,7 @@ policy, and the non-NixOS install scripts are out of scope.
 ## Goals
 
 - Expose all existing app settings that make sense system-wide.
-- Provision a complete `/etc/palisade/config.json` for the NixOS fallback path.
+- Provision a complete `/etc/rustyconnect/config.json` for the NixOS fallback path.
 - Package `gpclient` with the NixOS module when the gpclient backend is selected.
 - Keep secrets out of Nix configuration and the generated JSON.
 
@@ -29,7 +29,7 @@ policy, and the non-NixOS install scripts are out of scope.
 
 ## Constraints
 
-- `AppConfig` in `palisade-core/src/config.rs` is the source of truth for JSON
+- `AppConfig` in `rustyconnect-core/src/config.rs` is the source of truth for JSON
   field names and enum spellings (`Password`, `Saml`, `Openconnect`, `Gpclient`,
   `System`, `Dark`, `Light`).
 - The NixOS module currently generates `auth` correctly but omits `backend`,
@@ -56,12 +56,12 @@ policy, and the non-NixOS install scripts are out of scope.
 
 ## Decisions
 
-- Add `services.palisade.backend`: `"openconnect"` (default) or `"gpclient"`.
+- Add `services.rustyconnect.backend`: `"openconnect"` (default) or `"gpclient"`.
   It sets every provisioned portal's `backend` and controls whether
   `pkgs.gpclient` is installed.
-- Add `services.palisade.reuseCredentials` (bool, default `true`) and write it
+- Add `services.rustyconnect.reuseCredentials` (bool, default `true`) and write it
   to each portal as `reuse_credentials`.
-- Add `services.palisade.connectAtStartup` and `closeToTray` (bools, default
+- Add `services.rustyconnect.connectAtStartup` and `closeToTray` (bools, default
   `false`) and write them under `settings`.
 - Add an optional per-portal `backend` override. Portal-level values win over
   the service-level `backend`, so mixed setups are possible.
@@ -78,7 +78,7 @@ policy, and the non-NixOS install scripts are out of scope.
 - nixpkgs' `gpclient` invokes `gpauth`/`gpservice` and expects the upstream
   privilege flow. The module will install the package and set its path, but it
   will not add sudo/polkit rules for gpclient in this change. Running gpclient
-  from Palisade on NixOS remains unverified and may require a separate helper
+  from RustyConnect on NixOS remains unverified and may require a separate helper
   integration; this design does not claim to fix gpclient root access.
 - Keep the existing `openconnectPackage`, `allowedUsers`, and sudo wrapper
   behavior unchanged.

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Expand `services.palisade` so NixOS can declaratively select the tunnel backend and set the app settings that belong in `/etc/palisade/config.json`.
+**Goal:** Expand `services.rustyconnect` so NixOS can declaratively select the tunnel backend and set the app settings that belong in `/etc/rustyconnect/config.json`.
 
 **Architecture:** The NixOS module remains the generator of the fallback config. New options are added to `module.nix`; the generated JSON is validated with a small Nix assertion test and `nix flake check`. The privilege model stays unchanged: openconnect continues through the sudo wrapper, and gpclient is only installed/path-wired, with its root flow explicitly unverified.
 
@@ -12,8 +12,8 @@
 
 ## Global Constraints
 
-- No secrets in Nix configuration or `/etc/palisade/config.json`.
-- JSON field names and enum spellings must match `palisade-core/src/config.rs`: `auth` is `"Password"`/`"Saml"`, `backend` is `"Openconnect"`/`"Gpclient"`, `theme` is `"System"`.
+- No secrets in Nix configuration or `/etc/rustyconnect/config.json`.
+- JSON field names and enum spellings must match `rustyconnect-core/src/config.rs`: `auth` is `"Password"`/`"Saml"`, `backend` is `"Openconnect"`/`"Gpclient"`, `theme` is `"System"`.
 - Existing `openconnectPackage`, `allowedUsers`, and sudo wrapper behavior must not change.
 - `last_portal` remains `null`; `connectAtStartup` is written but does not auto-select a portal from the system config.
 - Nix flake only sees git-tracked files; `git add` new Nix files before any `nix build`.
@@ -36,18 +36,18 @@
 - Test: `flake.nix` module-eval check (extended in Task 2)
 
 **Interfaces:**
-- Consumes: `services.palisade.portals`, `services.palisade.allowedUsers`, `services.palisade.openconnectPackage` from the existing module.
+- Consumes: `services.rustyconnect.portals`, `services.rustyconnect.allowedUsers`, `services.rustyconnect.openconnectPackage` from the existing module.
 - Produces:
-  - `services.palisade.backend` — enum `"openconnect" | "gpclient"`, default `"openconnect"`.
-  - `services.palisade.reuseCredentials` — bool, default `true`.
-  - `services.palisade.connectAtStartup` — bool, default `false`.
-  - `services.palisade.closeToTray` — bool, default `false`.
+  - `services.rustyconnect.backend` — enum `"openconnect" | "gpclient"`, default `"openconnect"`.
+  - `services.rustyconnect.reuseCredentials` — bool, default `true`.
+  - `services.rustyconnect.connectAtStartup` — bool, default `false`.
+  - `services.rustyconnect.closeToTray` — bool, default `false`.
   - Per-portal `backend` — same enum, default from service-level `backend`.
-  - Generated `/etc/palisade/config.json` containing all fields above plus `gpclient_bin`.
+  - Generated `/etc/rustyconnect/config.json` containing all fields above plus `gpclient_bin`.
 
 - [ ] **Step 1: Add new option declarations**
 
-In `module.nix`, inside `options.services.palisade`, add `backend`, `reuseCredentials`, `connectAtStartup`, and `closeToTray` with the defaults from Interfaces. In the `portalType` submodule, add a `backend` option whose default is the enclosing service-level `backend` value (use `config.services.palisade.backend`, not a hard-coded string). Use clear descriptions matching the Rust config meanings.
+In `module.nix`, inside `options.services.rustyconnect`, add `backend`, `reuseCredentials`, `connectAtStartup`, and `closeToTray` with the defaults from Interfaces. In the `portalType` submodule, add a `backend` option whose default is the enclosing service-level `backend` value (use `config.services.rustyconnect.backend`, not a hard-coded string). Use clear descriptions matching the Rust config meanings.
 
 - [ ] **Step 2: Generate the complete app config**
 
@@ -80,7 +80,7 @@ Expected: PASS including the existing `module-eval` check.
 
 ```bash
 git add module.nix
-git commit -m "feat(nixos): expand palisade module config options"
+git commit -m "feat(nixos): expand rustyconnect module config options"
 ```
 
 ---
@@ -92,21 +92,21 @@ git commit -m "feat(nixos): expand palisade module config options"
 - Uses: options from Task 1
 
 **Interfaces:**
-- Consumes: `services.palisade.backend`, `reuseCredentials`, `connectAtStartup`, `closeToTray`, and per-portal `backend`.
-- Produces: a `module-eval` check that verifies generated `/etc/palisade/config.json` JSON fields.
+- Consumes: `services.rustyconnect.backend`, `reuseCredentials`, `connectAtStartup`, `closeToTray`, and per-portal `backend`.
+- Produces: a `module-eval` check that verifies generated `/etc/rustyconnect/config.json` JSON fields.
 
 - [ ] **Step 1: Add eval assertions for generated config**
 
 In the existing eval-only `nixosSystem` check in `flake.nix`, add an `assertions` list. Keep the original configuration (default backend, one SAML portal) and add assertions that:
 - `builtins.fromJSON (builtins.readFile path)` parses the generated config;
-- `config.environment.etc."palisade/config.json".text` equals generated JSON;
+- `config.environment.etc."rustyconnect/config.json".text` equals generated JSON;
 - default portal has `backend == "Openconnect"` and `reuse_credentials == true`;
 - default settings have `"Openconnect"` binary with the sudo wrapper and empty `gpclient_bin`.
 
 - [ ] **Step 2: Add a second eval check for gpclient and overrides**
 
 Add a second eval-only `nixosSystem` in `flake.nix` (or a helper function used twice) with:
-- `services.palisade.backend = "gpclient"`;
+- `services.rustyconnect.backend = "gpclient"`;
 - `reuseCredentials = false`, `connectAtStartup = true`, `closeToTray = true`;
 - two portals: one without a portal-level backend, one with `backend = "openconnect"`.
 Assert that the first portal has `backend == "Gpclient"`, the second has `"Openconnect"`; both have `reuse_credentials == false`; settings have `connect_at_startup = true`, `close_to_tray = true`, and a non-empty `gpclient_bin`.
@@ -120,7 +120,7 @@ Expected: PASS; the new assertions are evaluated but the toplevel is not built.
 
 ```bash
 git add flake.nix
-git commit -m "test(nixos): check palisade declarative config fields"
+git commit -m "test(nixos): check rustyconnect declarative config fields"
 ```
 
 ---
@@ -137,7 +137,7 @@ git commit -m "test(nixos): check palisade declarative config fields"
 
 - [ ] **Step 1: Update the NixOS example**
 
-In `README.md`, update the `services.palisade` example to show `backend`, `reuseCredentials`, `connectAtStartup`, `closeToTray`, and a portal-level `backend` override. Mention that `gpclient` is installed automatically when selected and that its root privileges are not configured by this module.
+In `README.md`, update the `services.rustyconnect` example to show `backend`, `reuseCredentials`, `connectAtStartup`, `closeToTray`, and a portal-level `backend` override. Mention that `gpclient` is installed automatically when selected and that its root privileges are not configured by this module.
 
 - [ ] **Step 2: Run project verification**
 
@@ -157,12 +157,12 @@ Expected: only intended modified files plus the design doc and plan.
 
 ```bash
 git add README.md
-git commit -m "docs: document new palisade NixOS options"
+git commit -m "docs: document new rustyconnect NixOS options"
 ```
 
 ## Final Verification
 
 - `nix flake check` passes from the repository root.
-- Generated `/etc/palisade/config.json` includes backend, reuse, binary paths, and the selected app settings in both default and gpclient eval cases.
+- Generated `/etc/rustyconnect/config.json` includes backend, reuse, binary paths, and the selected app settings in both default and gpclient eval cases.
 - README documents the new options and the gpclient privilege caveat.
 - No passwords or secrets are introduced into Nix config or generated JSON.

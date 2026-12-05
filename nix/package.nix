@@ -1,4 +1,5 @@
 { lib
+, pkgs
 , rustPlatform
 , pkg-config
 , openssl
@@ -12,11 +13,15 @@
 , libxrandr
 , libxi
 , libxext
+, fontconfig
+, freetype
+, python3
+, curl
 , openconnect
 }:
 
 rustPlatform.buildRustPackage rec {
-  pname = "palisade";
+  pname = "rustyconnect";
   version = "0.1.0";
 
   src = lib.cleanSourceWith {
@@ -28,8 +33,18 @@ rustPlatform.buildRustPackage rec {
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config makeWrapper ];
-  buildInputs = [ openssl dbus.dev ];
+  # skia-bindings cannot download its prebuilt archive from the Nix sandbox,
+  # and a source build would need to vendor Skia's depot_tools. The prebuilt
+  # archive is fetched as a fixed-output derivation instead and exposed to the
+  # build script through its documented SKIA_BINARIES_URL override.
+  skiaBinaries = pkgs.fetchurl {
+    url = "https://github.com/rust-skia/skia-binaries/releases/download/0.78.2/skia-binaries-ec00cf219c4901d785ed-x86_64-unknown-linux-gnu-gl-textlayout.tar.gz";
+    hash = "sha256-HOIN5V03GDZoAVTTMETLUhLBVY19w3Otbc+oYfl4WZY=";
+  };
+
+  nativeBuildInputs = [ pkg-config makeWrapper python3 ];
+  SKIA_BINARIES_URL = "file://${skiaBinaries}";
+  buildInputs = [ openssl dbus.dev fontconfig.dev freetype.dev ];
 
   runtimeLibs = lib.makeLibraryPath [
     libGL
@@ -40,23 +55,25 @@ rustPlatform.buildRustPackage rec {
     libxrandr
     libxi
     libxext
+    fontconfig
+    freetype
   ];
 
   postInstall = ''
-    wrapProgram $out/bin/palisade \
+    wrapProgram $out/bin/rustyconnect \
       --prefix PATH : ${lib.makeBinPath [ openconnect ]} \
       --prefix LD_LIBRARY_PATH : $runtimeLibs
 
     mkdir -p $out/share/applications
-    substitute ${./palisade.desktop} $out/share/applications/palisade.desktop \
-      --replace-fail @BIN@ $out/bin/palisade
+    substitute ${./rustyconnect.desktop} $out/share/applications/rustyconnect.desktop \
+      --replace-fail @BIN@ $out/bin/rustyconnect
   '';
 
   meta = {
     description = "Open-source GUI client for Palo Alto GlobalProtect VPN (wraps openconnect)";
-    homepage = "https://github.com/varsoug/Palisade";
+    homepage = "https://github.com/varsoug/RustyConnect";
     license = lib.licenses.gpl3Plus;
-    mainProgram = "palisade";
+    mainProgram = "rustyconnect";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }
