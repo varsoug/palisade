@@ -154,7 +154,7 @@ impl RustyConnect {
     fn busy(&self) -> bool {
         matches!(
             self.state,
-            ConnState::Authenticating | ConnState::Connecting
+            ConnState::Authenticating | ConnState::Connecting | ConnState::Disconnecting
         )
     }
 

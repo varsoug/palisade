@@ -42,6 +42,11 @@ impl TrayState {
                 busy: true,
                 ..Default::default()
             },
+            ConnState::Disconnecting => Self {
+                label: "Disconnecting…".into(),
+                busy: true,
+                ..Default::default()
+            },
             ConnState::Connected(info) => Self {
                 label: if info.ip.is_empty() {
                     format!("Connected to {}", info.gateway)

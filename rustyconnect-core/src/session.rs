@@ -27,6 +27,10 @@ pub enum ConnState {
     Authenticating,
     Connecting,
     Connected(TunnelInfo),
+    /// User asked to disconnect; the backend teardown (GPConnect service
+    /// restart on Windows) can take several seconds — the UI shows this
+    /// instead of sitting on "Connected" with no feedback.
+    Disconnecting,
     Error(String),
 }
 
@@ -291,6 +295,7 @@ async fn worker_loop(
                 // Aborting the pump kills the child, but a root gpclient
                 // catches the signal and leaves tun0 and the routes behind.
                 // Ask it to tear the session down properly first.
+                report.set(ConnState::Disconnecting);
                 if let Some(portal) = active.take() {
                     disconnect_cleanup(&portal, &openconnect_bin).await;
                 }
@@ -781,14 +786,25 @@ fn process_line(line: &str, report: &Reporter, progress: &Arc<Mutex<Progress>>, 
         let info = p.info.clone();
         if info.ip.is_empty() {
             // gpclient does not print the tunnel address on its "Connected"
-            // line; ask the OS for the VPN interface address instead and
-            // re-emit the state once it is known.
+            // line; ask the OS for the VPN interface address instead. The
+            // GPConnect service can take several seconds to bring the
+            // adapter up after the "Connected" line, so poll for ~15 s and
+            // write the result back into `Progress` — otherwise a later
+            // details update would re-emit `Connected` with an empty IP.
             let report2 = report.clone();
+            let progress2 = progress.clone();
             std::thread::spawn(move || {
-                if let Some(ip) = tunnel_ip() {
-                    let mut info = info;
-                    info.ip = ip;
-                    report2.set(ConnState::Connected(info));
+                for _ in 0..30 {
+                    if let Some(ip) = tunnel_ip() {
+                        let info = {
+                            let mut p = progress2.lock().unwrap();
+                            p.info.ip = ip;
+                            p.info.clone()
+                        };
+                        report2.set(ConnState::Connected(info));
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
                 }
             });
         }

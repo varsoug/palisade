@@ -18,6 +18,11 @@ pub fn status_for(state: &ConnState) -> (String, String, u32) {
             "Retrieving configuration…".into(),
             0xc8871a,
         ),
+        ConnState::Disconnecting => (
+            "Disconnecting…".into(),
+            "Restoring network…".into(),
+            0xc8871a,
+        ),
         ConnState::Connected(info) => (
             "Connected".into(),
             if info.ip.is_empty() {
