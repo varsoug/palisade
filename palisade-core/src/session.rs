@@ -32,8 +32,15 @@ pub enum ConnState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TunnelInfo {
+    /// The portal host the user connected to.
     pub gateway: String,
     pub ip: String,
+    /// Address of the gateway, from openconnect's `Connected to <ip>:<port>`.
+    pub gateway_ip: String,
+    /// "IPsec (ESP)" or "SSL (HTTPS)"; empty when the backend did not say.
+    pub transport: String,
+    /// HIP report result, None when no HIP line was seen.
+    pub hip: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -47,6 +54,34 @@ pub enum ConnEvent {
     /// The portal asks for a one-time code; the GUI should prompt and call
     /// `Session::respond`. Carries the portal's instruction text.
     Challenge(String),
+}
+
+/// The shared state and the event channel. Every state change goes through
+/// `set`, so `Session::state()` and the GUI never disagree.
+#[derive(Clone)]
+struct Reporter {
+    state: Arc<Mutex<ConnState>>,
+    events: mpsc::UnboundedSender<ConnEvent>,
+}
+
+impl Reporter {
+    fn set(&self, s: ConnState) {
+        *self.state.lock().unwrap() = s.clone();
+        let _ = self.events.send(ConnEvent::State(s));
+    }
+
+    fn send(&self, ev: ConnEvent) {
+        let _ = self.events.send(ev);
+    }
+}
+
+/// Everything one connection needs to run, report and respawn itself.
+struct Attempt {
+    portal: PortalConfig,
+    password: Option<String>,
+    bin: PathBuf,
+    input_slot: InputSlot,
+    report: Reporter,
 }
 
 enum Job {
@@ -94,7 +129,11 @@ impl Session {
                         return;
                     }
                 };
-                rt.block_on(worker_loop(cmd_rx, event_tx, state2, input_slot2));
+                let report = Reporter {
+                    state: state2,
+                    events: event_tx,
+                };
+                rt.block_on(worker_loop(cmd_rx, report, input_slot2));
             })?;
 
         Ok(Session {
@@ -161,6 +200,24 @@ impl Drop for Session {
     }
 }
 
+fn backend_name(backend: &crate::Backend) -> &'static str {
+    match backend {
+        crate::Backend::Openconnect => "openconnect",
+        crate::Backend::Gpclient => "gpclient",
+    }
+}
+
+/// Keep console backends (gpclient, openconnect) from flashing a console
+/// window: the GUI is a windows-subsystem app with no console to share.
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_cmd: &mut Command) {}
+
 fn default_bin_for(backend: &crate::Backend) -> &'static str {
     match backend {
         crate::Backend::Openconnect => DEFAULT_OPENCONNECT_BIN,
@@ -199,8 +256,7 @@ async fn write_input_async(slot: &InputSlot, text: &str) {
 
 async fn worker_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<Job>,
-    events: mpsc::UnboundedSender<ConnEvent>,
-    state: Arc<Mutex<ConnState>>,
+    report: Reporter,
     input_slot: InputSlot,
 ) {
     let mut pump: Option<JoinHandle<()>> = None;
@@ -213,10 +269,13 @@ async fn worker_loop(
     let mut stale_cleared = false;
 
     while let Some(job) = cmd_rx.recv().await {
-        // Abort the previous connection task. The Child inside it has
-        // kill_on_drop set, so aborting kills openconnect.
-        if let Some(p) = pump.take() {
-            p.abort();
+        // Connect and Stop end the previous connection: its Child has
+        // kill_on_drop set, so aborting the task kills the backend. Respond
+        // must leave it running — it answers that very process.
+        if !matches!(job, Job::Respond(_)) {
+            if let Some(p) = pump.take() {
+                p.abort();
+            }
         }
 
         match job {
@@ -233,16 +292,14 @@ async fn worker_loop(
                 if let Some(portal) = active.take() {
                     disconnect_cleanup(&portal, &openconnect_bin).await;
                 }
-                *state.lock().unwrap() = ConnState::Disconnected;
-                let _ = events.send(ConnEvent::State(ConnState::Disconnected));
+                report.set(ConnState::Disconnected);
             }
             Job::Connect {
                 portal,
                 password,
                 openconnect_bin: bin,
             } => {
-                *state.lock().unwrap() = ConnState::Connecting;
-                let _ = events.send(ConnEvent::State(ConnState::Connecting));
+                report.set(ConnState::Connecting);
                 if !stale_cleared && portal.backend == crate::Backend::Gpclient {
                     stale_cleared = true;
                     clear_stale_session(&bin).await;
@@ -253,10 +310,7 @@ async fn worker_loop(
                 let (child, input) = match spawned {
                     Ok(v) => v,
                     Err(e) => {
-                        let bin_name = match portal.backend {
-                            crate::Backend::Openconnect => "openconnect",
-                            crate::Backend::Gpclient => "gpclient",
-                        };
+                        let bin_name = backend_name(&portal.backend);
                         let msg = if e.kind() == io::ErrorKind::NotFound {
                             format!(
                                 "{bin_name} binary not found ({}) — install {bin_name} \
@@ -266,19 +320,19 @@ async fn worker_loop(
                         } else {
                             format!("failed to start {bin_name}: {e}")
                         };
-                        *state.lock().unwrap() = ConnState::Error(msg.clone());
-                        let _ = events.send(ConnEvent::State(ConnState::Error(msg)));
+                        report.set(ConnState::Error(msg));
                         continue;
                     }
                 };
                 *input_slot.lock().unwrap() = input;
-                let state2 = Arc::clone(&state);
-                let events2 = events.clone();
-                let input_slot2 = Arc::clone(&input_slot);
-                pump = Some(tokio::spawn(async move {
-                    let _ = pump_output(child, portal, events2, state2, password, bin, input_slot2)
-                        .await;
-                }));
+                let attempt = Attempt {
+                    portal,
+                    password,
+                    bin,
+                    input_slot: Arc::clone(&input_slot),
+                    report: report.clone(),
+                };
+                pump = Some(tokio::spawn(pump_output(child, attempt)));
             }
         }
     }
@@ -290,25 +344,14 @@ async fn worker_loop(
 /// device; SIGTERM is caught and the interface plus routes survive. Its own
 /// `disconnect` subcommand signals that process and cleans up, so run it
 /// through the same wrapper (which supplies the sudo).
-async fn disconnect_cleanup(portal: &PortalConfig, bin: &PathBuf) {
+async fn disconnect_cleanup(portal: &PortalConfig, bin: &std::path::Path) {
     if portal.backend != crate::Backend::Gpclient {
         return;
     }
-    let mut cmd = Command::new(bin);
-    cmd.arg("disconnect").kill_on_drop(true);
     tracing::info!("running {} disconnect", bin.display());
-    // A wrapper that asks for a sudo password would block forever, and this
-    // runs on the worker thread that services every other command.
-    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
-    let output = match output {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::info!("disconnect timed out after 15s; continuing");
-            return;
-        }
-    };
-    match output {
-        Ok(out) => {
+    match run_disconnect(bin).await {
+        None => tracing::info!("disconnect timed out after 15s; continuing"),
+        Some(Ok(out)) => {
             let text = String::from_utf8_lossy(&out.stdout);
             let err = String::from_utf8_lossy(&out.stderr);
             tracing::info!(
@@ -318,8 +361,20 @@ async fn disconnect_cleanup(portal: &PortalConfig, bin: &PathBuf) {
                 err.trim()
             );
         }
-        Err(e) => tracing::info!("disconnect failed to run: {e}"),
+        Some(Err(e)) => tracing::info!("disconnect failed to run: {e}"),
     }
+}
+
+/// Run `<bin> disconnect` with a 15 s limit (None on timeout). A wrapper that
+/// asks for a sudo password would otherwise block forever, and this runs on
+/// the worker thread that services every other command.
+async fn run_disconnect(bin: &std::path::Path) -> Option<io::Result<std::process::Output>> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("disconnect").kill_on_drop(true);
+    hide_console(&mut cmd);
+    tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()
 }
 
 /// Tear down a VPN session left behind by a previous run.
@@ -328,16 +383,9 @@ async fn disconnect_cleanup(portal: &PortalConfig, bin: &PathBuf) {
 /// makes every later connect fail with "another instance". Called at startup
 /// before the first connect uses `bin`.
 pub async fn clear_stale_session(bin: &std::path::Path) {
-    let mut cmd = Command::new(bin);
-    cmd.arg("disconnect").kill_on_drop(true);
-    // Same reason as `disconnect_cleanup`: never block the worker on a
-    // wrapper that may want a password.
-    let output = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::info!("startup cleanup timed out after 15s; continuing");
-            return;
-        }
+    let Some(output) = run_disconnect(bin).await else {
+        tracing::info!("startup cleanup timed out after 15s; continuing");
+        return;
     };
     match output {
         Ok(out) => {
@@ -351,7 +399,11 @@ pub async fn clear_stale_session(bin: &std::path::Path) {
 }
 
 /// Build the openconnect/gpclient command line, portal argument included.
-fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
+fn build_command(
+    portal: &PortalConfig,
+    bin: &PathBuf,
+    settings: &crate::Settings,
+) -> io::Result<Command> {
     if portal.auth == crate::AuthMode::Password && portal.username.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -400,12 +452,17 @@ fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
             //
             // `--os` takes the full name here (Linux|Windows|Mac), unlike
             // openconnect's `--os=win`.
-            cmd.arg("--ignore-tls-errors")
-                .arg("connect")
+            if settings.gpclient_ignore_tls_errors {
+                cmd.arg("--ignore-tls-errors");
+            }
+            cmd.arg("connect")
                 .arg(&portal.portal)
                 .arg("--os=Windows")
                 .arg("--user")
                 .arg(&portal.username);
+            if settings.gpclient_hip {
+                cmd.arg("--hip");
+            }
             if portal.auth == crate::AuthMode::Saml {
                 // Without this gpclient opens its own embedded webview, which
                 // a CLI-spawned process cannot show or drive. `--browser`
@@ -417,6 +474,7 @@ fn build_command(portal: &PortalConfig, bin: &PathBuf) -> io::Result<Command> {
 
     // Dropping the pump task (abort/replace) must kill the child.
     cmd.kill_on_drop(true);
+    hide_console(&mut cmd);
     Ok(cmd)
 }
 
@@ -429,7 +487,7 @@ fn spawn_openconnect(
     use nix::pty::openpty;
     use std::os::unix::io::OwnedFd;
 
-    let mut cmd = build_command(portal, bin)?;
+    let mut cmd = build_command(portal, bin, &crate::AppConfig::load().settings)?;
 
     // OpenConnect answers follow-up prompts (OTP challenge) only when its
     // stdin is a TTY, so run it on a PTY and service prompts ourselves via
@@ -469,7 +527,7 @@ fn spawn_openconnect(
     password: Option<&str>,
     bin: &PathBuf,
 ) -> io::Result<(Child, Option<InputHandle>)> {
-    let mut cmd = build_command(portal, bin)?;
+    let mut cmd = build_command(portal, bin, &crate::AppConfig::load().settings)?;
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -513,6 +571,7 @@ fn browser_opener() -> &'static str {
     "xdg-open"
 }
 
+#[derive(Default)]
 struct Progress {
     connected: bool,
     /// The attempt found a tunnel started by an earlier run instead of
@@ -528,14 +587,13 @@ struct Progress {
 }
 
 /// Translate one openconnect output line into state/stage/challenge events.
-fn process_line(
-    line: &str,
-    events: &mpsc::UnboundedSender<ConnEvent>,
-    progress: &Arc<Mutex<Progress>>,
-    portal: &str,
-) {
+fn process_line(line: &str, report: &Reporter, progress: &Arc<Mutex<Progress>>, portal: &str) {
     let mut p = progress.lock().unwrap();
+    let details_changed = update_details(line, &mut p.info);
     if p.connected {
+        if details_changed {
+            report.set(ConnState::Connected(p.info.clone()));
+        }
         p.last_line = line.to_string();
         return;
     }
@@ -543,36 +601,31 @@ fn process_line(
         p.connected = true;
         p.info.ip = ip;
         p.info.gateway = portal.to_string();
-        let _ = events.send(ConnEvent::State(ConnState::Connected(p.info.clone())));
+        report.set(ConnState::Connected(p.info.clone()));
     } else {
         if is_auth_failure(line) {
             p.auth_failed = true;
-            let _ = events.send(ConnEvent::State(ConnState::Error(
-                "authentication failed".into(),
-            )));
+            report.set(ConnState::Error("authentication failed".into()));
         }
-        // A previous session outlived the app (crash, kill, logout). The
-        // tunnel is already up, so telling the user "error" would be wrong and
-        // would hide a working VPN.
         // A previous session outlived the app (crash, kill, logout) and holds
         // the lock. Report that the tunnel exists, but mark it NOT as a
         // successful connect: `finish_child` treats `connected` as "died
         // unexpectedly, reconnect", which would respawn in a tight loop.
         if is_already_running(line) {
             p.stale_session = true;
-            let _ = events.send(ConnEvent::State(ConnState::Connected(TunnelInfo {
+            report.set(ConnState::Connected(TunnelInfo {
                 gateway: portal.to_string(),
-                ip: String::new(),
-            })));
+                ..TunnelInfo::default()
+            }));
         }
         if let Some(stage) = stage_for_line(line, &p.stage) {
             p.stage = stage.into();
-            let _ = events.send(ConnEvent::Stage(stage.into()));
+            report.send(ConnEvent::Stage(stage.into()));
         }
         if !p.challenge_sent && is_challenge_prompt(line) {
             p.challenge_sent = true;
             let msg = server_message(&p.last_line);
-            let _ = events.send(ConnEvent::Challenge(msg));
+            report.send(ConnEvent::Challenge(msg));
         }
     }
     p.last_line = line.to_string();
@@ -583,18 +636,57 @@ fn process_line(
 /// OpenConnect prints "Enter login credentials" whenever it starts a fresh
 /// authentication dialog — including after a retry, when the password field is
 /// asked for again rather than a one-time code.
+#[cfg_attr(windows, allow(dead_code))]
 fn is_login_prompt(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     l.contains("enter login credentials") || l.contains("enter your username")
 }
 
+/// Pick up details printed around "Connected as": the gateway address, the
+/// transport (ESP replaces the initial HTTPS tunnel a moment later) and the
+/// HIP result. Returns true when anything changed.
+fn update_details(line: &str, info: &mut TunnelInfo) -> bool {
+    let before = info.clone();
+    if let Some((host, port)) = line
+        .trim()
+        .strip_prefix("Connected to ")
+        .and_then(|rest| rest.rsplit_once(':'))
+    {
+        if host.parse::<std::net::IpAddr>().is_ok() && port.parse::<u16>().is_ok() {
+            info.gateway_ip = host.to_string();
+        }
+    }
+    let l = line.to_ascii_lowercase();
+    if l.contains("esp session established") || l.contains("esp tunnel connected") {
+        info.transport = "IPsec (ESP)".into();
+    } else if l.contains("using https instead")
+        || (info.transport.is_empty()
+            && (l.contains("connected as") || l.contains("configured as"))
+            && (l.contains("using ssl") || l.contains("with ssl")))
+    {
+        info.transport = "SSL (HTTPS)".into();
+    }
+    if l.contains("hip report") {
+        if l.contains("success") {
+            info.hip = Some(true);
+        } else if l.contains("fail") || l.contains("error") {
+            info.hip = Some(false);
+        }
+    }
+    *info != before
+}
+
 /// Recognise a successful tunnel from either backend's wording.
 ///
-/// openconnect: `Connected as 10.1.2.3, using SSL`
+/// openconnect: `Connected as 10.1.2.3, using SSL` (8.x) or
+///              `Configured as 10.1.2.3, with SSL connected and ESP in progress` (9.x)
 /// gpclient:    `Connected to VPN, pipe_fd: 14` (no address on that line, so
 ///              the tunnel IP is left empty rather than making the state wait)
 fn connected_ip(line: &str) -> Option<String> {
-    if let Some(rest) = line.split("Connected as").nth(1) {
+    if let Some(rest) = ["Connected as", "Configured as"]
+        .iter()
+        .find_map(|p| line.split(p).nth(1))
+    {
         let ip = rest.split(',').next().unwrap_or("").trim().to_string();
         return Some(ip);
     }
@@ -692,17 +784,14 @@ fn is_auth_failure(line: &str) -> bool {
 }
 
 /// Shared tail: wait for the child, then either reconnect or finalize state.
-#[allow(clippy::too_many_arguments)]
-async fn finish_child(
-    mut child: Child,
-    progress: Arc<Mutex<Progress>>,
-    portal: PortalConfig,
-    events: mpsc::UnboundedSender<ConnEvent>,
-    state: Arc<Mutex<ConnState>>,
-    password: Option<String>,
-    bin: PathBuf,
-    input_slot: InputSlot,
-) {
+async fn finish_child(mut child: Child, progress: Arc<Mutex<Progress>>, run: Attempt) {
+    let Attempt {
+        portal,
+        password,
+        bin,
+        input_slot,
+        report,
+    } = run;
     let status = child.wait().await.ok();
     let (connected, stale, auth_failed) = {
         let p = progress.lock().unwrap();
@@ -718,12 +807,13 @@ async fn finish_child(
         return;
     }
 
-    // Credentials were rejected: show the error and stop. Retrying at this
-    // point only re-prompts the portal and looks like a hung login.
-    if auth_failed {
+    // Credentials were rejected before a tunnel came up: show the error and
+    // stop. Retrying at this point only re-prompts the portal and looks like
+    // a hung login. A failure line followed by a successful connect (e.g. a
+    // rejected cookie, then a password login) must still allow reconnect.
+    if auth_failed && !connected {
         let msg = "authentication failed: check username/password in the portal settings";
-        *state.lock().unwrap() = ConnState::Error(msg.into());
-        let _ = events.send(ConnEvent::State(ConnState::Error(msg.into())));
+        report.set(ConnState::Error(msg.into()));
         return;
     }
 
@@ -731,53 +821,58 @@ async fn finish_child(
         // Unexpected drop (not killed by us): maybe reconnect.
         let want_reconnect = crate::AppConfig::load().settings.reconnect_on_drop;
         if want_reconnect {
-            let _ = events.send(ConnEvent::State(ConnState::Connecting));
-            *state.lock().unwrap() = ConnState::Connecting;
+            report.set(ConnState::Connecting);
             tokio::time::sleep(Duration::from_secs(3)).await;
-            if let Ok((new_child, input)) = spawn_openconnect(&portal, password.as_deref(), &bin) {
-                *input_slot.lock().unwrap() = input;
-                Box::pin(pump_output(
-                    new_child, portal, events, state, password, bin, input_slot,
-                ))
-                .await;
-                return;
+            match spawn_openconnect(&portal, password.as_deref(), &bin) {
+                Ok((new_child, input)) => {
+                    *input_slot.lock().unwrap() = input;
+                    let attempt = Attempt {
+                        portal,
+                        password,
+                        bin,
+                        input_slot,
+                        report,
+                    };
+                    Box::pin(pump_output(new_child, attempt)).await;
+                    return;
+                }
+                Err(e) => {
+                    let name = backend_name(&portal.backend);
+                    report.set(ConnState::Error(format!(
+                        "reconnect: failed to start {name}: {e}"
+                    )));
+                    return;
+                }
             }
         }
-        *state.lock().unwrap() = ConnState::Disconnected;
-        let _ = events.send(ConnEvent::State(ConnState::Disconnected));
+        report.set(ConnState::Disconnected);
     } else {
-        let bin_name = match portal.backend {
-            crate::Backend::Openconnect => "openconnect",
-            crate::Backend::Gpclient => "gpclient",
-        };
+        let bin_name = backend_name(&portal.backend);
         let msg = format!(
             "{bin_name} exited{}",
             status.map(|s| format!(" with {s}")).unwrap_or_default()
         );
-        *state.lock().unwrap() = ConnState::Error(msg.clone());
-        let _ = events.send(ConnEvent::State(ConnState::Error(msg)));
+        report.set(ConnState::Error(msg));
     }
 }
 
 #[cfg(unix)]
-async fn pump_output(
-    child: Child,
-    portal: PortalConfig,
-    events: mpsc::UnboundedSender<ConnEvent>,
-    state: Arc<Mutex<ConnState>>,
-    password: Option<String>,
-    bin: PathBuf,
-    input_slot: InputSlot,
-) {
+async fn pump_output(child: Child, run: Attempt) {
+    let Attempt {
+        portal,
+        password,
+        bin,
+        input_slot,
+        report,
+    } = run;
+    let events = report.events.clone();
     // The input handle (PTY master) sits in input_slot; take a writer clone.
     let writer = {
         let guard = input_slot.lock().unwrap();
         guard.as_ref().and_then(|f| f.try_clone().ok())
     };
     let Some(writer) = writer else {
-        let _ = events.send(ConnEvent::State(ConnState::Error(
-            "no PTY master handle".into(),
-        )));
+        report.set(ConnState::Error("no PTY master handle".into()));
         return;
     };
 
@@ -797,20 +892,13 @@ async fn pump_output(
         }
     }
 
-    let progress = Arc::new(Mutex::new(Progress {
-        connected: false,
-        info: TunnelInfo::default(),
-        stage: String::new(),
-        last_line: String::new(),
-        stale_session: false,
-        auth_failed: false,
-        challenge_sent: false,
-    }));
+    let progress = Arc::new(Mutex::new(Progress::default()));
 
     // Reader: blocking loop on the PTY master; unbounded mpsc::Sender is
     // usable from any thread, so parse lines right here.
     let reader_handle = {
         let events = events.clone();
+        let report = report.clone();
         let progress = Arc::clone(&progress);
         let portal_name = portal.portal.clone();
         let username = portal.username.clone();
@@ -858,7 +946,7 @@ async fn pump_output(
                         }
                         tracing::info!("openconnect: {line}");
                         let _ = events.send(ConnEvent::Log(line.clone()));
-                        process_line(&line, &events, &progress, &portal_name);
+                        process_line(&line, &report, &progress, &portal_name);
 
                         if is_login_prompt(&line) && password_auth && (password_pending || reuse) {
                             let first = password_pending;
@@ -901,22 +989,26 @@ async fn pump_output(
     };
 
     let _ = reader_handle.await;
-    finish_child(
-        child, progress, portal, events, state, password, bin, input_slot,
-    )
-    .await;
+    let attempt = Attempt {
+        portal,
+        password,
+        bin,
+        input_slot,
+        report,
+    };
+    finish_child(child, progress, attempt).await;
 }
 
 #[cfg(windows)]
-async fn pump_output(
-    mut child: Child,
-    portal: PortalConfig,
-    events: mpsc::UnboundedSender<ConnEvent>,
-    state: Arc<Mutex<ConnState>>,
-    password: Option<String>,
-    bin: PathBuf,
-    input_slot: InputSlot,
-) {
+async fn pump_output(mut child: Child, run: Attempt) {
+    let Attempt {
+        portal,
+        password,
+        bin,
+        input_slot,
+        report,
+    } = run;
+    let events = report.events.clone();
     use tokio::io::AsyncWriteExt;
 
     // On Windows stdin is a pipe (not a PTY). The handle was taken in
@@ -933,51 +1025,40 @@ async fn pump_output(
         *input_slot.lock().unwrap() = handle;
     }
 
-    let progress = Arc::new(Mutex::new(Progress {
-        connected: false,
-        info: TunnelInfo::default(),
-        stage: String::new(),
-        last_line: String::new(),
-        stale_session: false,
-        auth_failed: false,
-        challenge_sent: false,
-    }));
+    let progress = Arc::new(Mutex::new(Progress::default()));
 
     use tokio::io::AsyncBufReadExt;
     let stderr = child.stderr.take();
     let stdout = child.stdout.take();
+    let readers: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] = [
+        stdout.map(|s| Box::new(s) as _),
+        stderr.map(|s| Box::new(s) as _),
+    ];
     let mut handles = Vec::new();
-    if let Some(s) = stdout {
+    for s in readers.into_iter().flatten() {
         let (events, progress) = (events.clone(), Arc::clone(&progress));
+        let report = report.clone();
         let portal_name = portal.portal.clone();
         handles.push(tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::info!("openconnect: {line}");
                 let _ = events.send(ConnEvent::Log(line.clone()));
-                process_line(&line, &events, &progress, &portal_name);
-            }
-        }));
-    }
-    if let Some(s) = stderr {
-        let (events, progress) = (events.clone(), Arc::clone(&progress));
-        let portal_name = portal.portal.clone();
-        handles.push(tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::info!("openconnect: {line}");
-                let _ = events.send(ConnEvent::Log(line.clone()));
-                process_line(&line, &events, &progress, &portal_name);
+                process_line(&line, &report, &progress, &portal_name);
             }
         }));
     }
     for h in handles {
         let _ = h.await;
     }
-    finish_child(
-        child, progress, portal, events, state, password, bin, input_slot,
-    )
-    .await;
+    let attempt = Attempt {
+        portal,
+        password,
+        bin,
+        input_slot,
+        report,
+    };
+    finish_child(child, progress, attempt).await;
 }
 
 #[cfg(test)]
@@ -989,7 +1070,9 @@ mod tests {
         assert!(is_auth_failure("Authentication failure; please try again"));
         assert!(is_auth_failure("Login failed"));
         assert!(is_auth_failure("HTTP 401"));
-        assert!(is_auth_failure("GP response error: reason=auth-failed, status=512"));
+        assert!(is_auth_failure(
+            "GP response error: reason=auth-failed, status=512"
+        ));
         assert!(!is_auth_failure("Connected as 10.0.0.1, using SSL"));
     }
 
@@ -1042,18 +1125,29 @@ mod tests {
     #[test]
     fn gpclient_argv_is_a_connect_invocation() {
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let cmd = build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap();
+        let cmd = build_command(
+            &p,
+            &PathBuf::from("/bin/gpclient"),
+            &crate::Settings::default(),
+        )
+        .unwrap();
         assert_eq!(
             args_of(&cmd),
-            [
-                "--ignore-tls-errors",
-                "connect",
-                "vpn.etsp.ru",
-                "--os=Windows",
-                "--user",
-                "alice",
-            ]
+            ["connect", "vpn.etsp.ru", "--os=Windows", "--user", "alice",]
         );
+    }
+
+    #[test]
+    fn gpclient_tls_and_hip_follow_settings() {
+        let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
+        let settings = crate::Settings {
+            gpclient_ignore_tls_errors: true,
+            gpclient_hip: true,
+            ..crate::Settings::default()
+        };
+        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient"), &settings).unwrap());
+        assert_eq!(args[0], "--ignore-tls-errors");
+        assert!(args.contains(&"--hip".to_string()));
     }
 
     #[test]
@@ -1064,6 +1158,7 @@ mod tests {
             &build_command(
                 &portal(crate::Backend::Openconnect, crate::AuthMode::Password),
                 &PathBuf::from("/bin/openconnect"),
+                &crate::Settings::default(),
             )
             .unwrap(),
         );
@@ -1074,6 +1169,7 @@ mod tests {
             &build_command(
                 &portal(crate::Backend::Gpclient, crate::AuthMode::Password),
                 &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
             )
             .unwrap(),
         );
@@ -1086,7 +1182,14 @@ mod tests {
         // The password travels over the PTY; a secret in argv is readable by
         // any local user via ps or /proc/<pid>/cmdline.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         for forbidden in ["--passwd-on-stdin", "--password", "-p"] {
             assert!(
                 !args.iter().any(|a| a == forbidden),
@@ -1106,6 +1209,10 @@ mod tests {
     #[test]
     fn connected_detection_covers_both_backends() {
         // openconnect wording, address present.
+        assert_eq!(
+            connected_ip("Configured as 10.1.2.3, with SSL connected and ESP in progress"),
+            Some("10.1.2.3".into())
+        );
         assert_eq!(
             connected_ip("Connected as 10.1.2.3, using SSL"),
             Some("10.1.2.3".to_string())
@@ -1143,7 +1250,14 @@ mod tests {
         // The HIP/CSD wrapper and the external-browser hook are openconnect
         // features; gpclient handles both itself and would reject the flags.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(!args.iter().any(|a| a.starts_with("--csd-wrapper")));
         assert!(!args.iter().any(|a| a.starts_with("--external-browser")));
         assert!(!args.iter().any(|a| a == "--protocol=gp"));
@@ -1154,19 +1268,40 @@ mod tests {
         // The embedded webview cannot be driven from a spawned child, so SAML
         // must be delegated to the desktop browser.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(args.contains(&"--browser".to_string()));
 
         // Password auth must not carry it.
         let p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/gpclient")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/gpclient"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert!(!args.contains(&"--browser".to_string()));
     }
 
     #[test]
     fn openconnect_argv_keeps_gp_flags_and_portal_last() {
         let p = portal(crate::Backend::Openconnect, crate::AuthMode::Saml);
-        let args = args_of(&build_command(&p, &PathBuf::from("/bin/openconnect")).unwrap());
+        let args = args_of(
+            &build_command(
+                &p,
+                &PathBuf::from("/bin/openconnect"),
+                &crate::Settings::default(),
+            )
+            .unwrap(),
+        );
         assert_eq!(args[0], "--protocol=gp");
         assert!(args.contains(&"--os=win".to_string()));
         assert!(args.iter().any(|a| a.starts_with("--external-browser")));
@@ -1177,7 +1312,12 @@ mod tests {
     fn password_auth_requires_a_username() {
         let mut p = portal(crate::Backend::Gpclient, crate::AuthMode::Password);
         p.username.clear();
-        assert!(build_command(&p, &PathBuf::from("/bin/gpclient")).is_err());
+        assert!(build_command(
+            &p,
+            &PathBuf::from("/bin/gpclient"),
+            &crate::Settings::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -1192,5 +1332,57 @@ mod tests {
         });
         rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("Session::drop deadlocked");
+    }
+
+    #[test]
+    fn details_from_openconnect_lines() {
+        let mut info = TunnelInfo::default();
+        assert!(update_details("Connected to 31.13.33.196:443", &mut info));
+        assert!(update_details(
+            "Connected as 172.16.24.203, using SSL, with ESP in progress",
+            &mut info
+        ));
+        assert_eq!(info.transport, "SSL (HTTPS)");
+        let mut v9 = TunnelInfo::default();
+        assert!(update_details(
+            "Configured as 172.16.24.203, with SSL connected and ESP in progress",
+            &mut v9
+        ));
+        assert_eq!(v9.transport, "SSL (HTTPS)");
+        assert!(update_details(
+            "ESP session established with server",
+            &mut info
+        ));
+        assert!(update_details(
+            "HIP report submitted successfully.",
+            &mut info
+        ));
+        assert!(!update_details("Connected to VPN, pipe_fd: 14", &mut info));
+        assert_eq!(info.gateway_ip, "31.13.33.196");
+        assert_eq!(info.transport, "IPsec (ESP)");
+        assert_eq!(info.hip, Some(true));
+    }
+
+    #[test]
+    fn connect_line_updates_shared_state() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let report = Reporter {
+            state: Arc::new(Mutex::new(ConnState::Connecting)),
+            events,
+        };
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        process_line(
+            "Connected as 10.0.0.1, using SSL",
+            &report,
+            &progress,
+            "vpn",
+        );
+        assert!(
+            matches!(&*report.state.lock().unwrap(), ConnState::Connected(i) if i.ip == "10.0.0.1")
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ConnEvent::State(ConnState::Connected(_)))
+        ));
     }
 }

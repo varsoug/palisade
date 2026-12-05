@@ -84,10 +84,9 @@ VPN connectivity may be disabled or limited without HIP report submission.
 In practice: `tun0` is created, routes to `10.0.0.0/8` and `10.50.11.x` are
 installed, ICMP to corporate hosts works.
 
-**Fix applied locally:** removed `.arg("--hip")` from the `Backend::Gpclient`
-arm of `build_command()` in `palisade-core/src/session.rs` (backup at
-`session.rs.bak`) and rebuilt. If HIP becomes necessary, restore the flag
-and fix the wrapper to call `/usr/bin/gpclient.real` as UID 1000 via
+**Fix:** `--hip` is now opt-in ("Submit HIP report (gpclient)" in Settings,
+off by default). If HIP becomes necessary, enable it and fix the wrapper to
+call `/usr/bin/gpclient.real` as UID 1000 via
 `--hip-user 1000`, with a world-writable or root-owned log path.
 
 ## Gotcha 3: pkexec resets cwd and strips XDG_RUNTIME_DIR

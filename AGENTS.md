@@ -31,7 +31,9 @@ config, and the OS keyring.
     - `Backend::Openconnect` — `openconnect --protocol=gp --os=win --user U`
       with optional `--csd-wrapper` (HIP), `--external-browser=xdg-open|open|cmd`
       (SAML) and the portal host last; password goes over stdin/PTY.
-    - `Backend::Gpclient` — `gpclient connect <portal> --os=Windows --user U --hip`
+    - `Backend::Gpclient` — `gpclient [--ignore-tls-errors] connect <portal> --os=Windows --user U [--hip]`
+      (both flags are opt-in via `Settings.gpclient_ignore_tls_errors` /
+      `Settings.gpclient_hip`)
       (note: gpclient wants `Windows`, openconnect wants `win`). A gpclient
       portal looks up `Settings.gpclient_bin` (default `gpclient` on `PATH`);
       it must never be launched through the `openconnect_bin` wrapper.
@@ -51,7 +53,8 @@ config, and the OS keyring.
     account `portal|username`). Secrets never touch disk.
 - `palisade-gui/` — egui binary (`palisade`): portal list editor, password
   prompt window, connect/disconnect, rolling log view, settings.
-  `src/app.rs` holds all UI code.
+  `src/app.rs` holds all UI code. It is being replaced by a Slint UI; the
+  plan, mockups and required deviations are in README → "Roadmap: Slint UI".
 - `flake.nix`, `module.nix`, `shell.nix`, `nix/` — NixOS-first packaging:
   `nix/package.nix` (buildRustPackage + wrapProgram: openconnect on PATH,
   GL/Wayland/X11 runtime libs), `module.nix` (NixOS module:
@@ -91,6 +94,9 @@ real VPN connectivity is verified manually against a portal). On this host,
 the rustup binary does NOT run (NixOS); use the dev shell.
 
 ## Conventions and cautions
+
+- Update the docs (README, AGENTS.md) in the same PR as the change they
+  describe.
 
 - Keep the GUI dependency-light: no webview, no heavy widget frameworks. egui
   is used with `default-features = false` and only `glow` + `x11`/`wayland`.
@@ -132,7 +138,7 @@ and stores that handle, so taking it again from `child.stdin` writes nothing
 and gpclient blocks forever on `read_line()`. Portal auth rejection
 (`auth-failed` / `status=512`) is terminal: do not reconnect, show an error.
 Portal certificates that are not in the system store need `--ignore-tls-errors`
-(passed by the gpclient backend). `ksni` (StatusNotifier) does not exist on
+(enable "Ignore TLS certificate errors" in Settings; off by default). `ksni` (StatusNotifier) does not exist on
 Windows, so `tray_win.rs` implements the tray with `Shell_NotifyIconW`; without
 it `close_to_tray` degrades into killing the app and tearing down the VPN.
 The `.exe` icon comes from `assets/palisade-icon.ico` embedded via

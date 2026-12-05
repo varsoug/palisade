@@ -26,7 +26,9 @@ fn main() {
                 );
             }
             Ok(s) => println!("cargo:warning=resource compiler failed: {s}"),
-            Err(e) => println!("cargo:warning=resource compiler not found ({e}); exe will use default icon"),
+            Err(e) => println!(
+                "cargo:warning=resource compiler not found ({e}); exe will use default icon"
+            ),
         }
     }
 }

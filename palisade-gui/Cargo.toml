@@ -4,6 +4,7 @@ description = "Open-source GUI client for Palo Alto GlobalProtect VPN (wraps ope
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "palisade"
@@ -22,10 +23,10 @@ eframe = { version = "0.31", default-features = false, features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ksni = { version = "0.3", features = ["blocking"] }
 fs2 = "0.4.3"
-directories = "5"
+directories = "6"
 png = "0.18.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+ksni = { version = "0.3", features = ["blocking"] }

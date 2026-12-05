@@ -70,15 +70,22 @@ pub struct Settings {
     /// Connect to the last used portal as soon as the app starts, e.g. right
     /// after logging in when combined with `autostart`.
     pub connect_at_startup: bool,
-    /// OpenConnect binary to spawn. Empty string means "find `openconnect`
-    /// on PATH". The NixOS module sets this to a sudo wrapper.
+    /// OpenConnect binary to spawn. Empty string means "the bundled copy
+    /// (Windows release zip), else find `openconnect` on PATH". The NixOS
+    /// module sets this to a sudo wrapper.
     pub openconnect_bin: String,
     /// gpclient binary to spawn (`Backend::Gpclient` portals). Empty string
-    /// means "find `gpclient` on PATH".
+    /// means "the bundled copy (Windows), else find `gpclient` on PATH".
     pub gpclient_bin: String,
     /// Closing or minimising hides the window to the tray instead of quitting,
     /// so the VPN can keep running without a taskbar entry.
     pub close_to_tray: bool,
+    /// gpclient portals: pass `--ignore-tls-errors`. Skips certificate
+    /// verification, so only enable it for portals with broken certificates.
+    pub gpclient_ignore_tls_errors: bool,
+    /// gpclient portals: pass `--hip` so a host posture report is submitted.
+    /// Off by default: gpclient's HIP script fails when run by the root helper.
+    pub gpclient_hip: bool,
     /// Colour scheme. Defaults to Following the desktop.
     #[serde(default)]
     pub theme: Theme,
@@ -91,6 +98,8 @@ impl Default for Settings {
             autostart: false,
             connect_at_startup: false,
             close_to_tray: false,
+            gpclient_ignore_tls_errors: false,
+            gpclient_hip: false,
             openconnect_bin: String::new(),
             gpclient_bin: String::new(),
             theme: Theme::System,
@@ -99,18 +108,32 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Configured binary for `backend`, or None to find it on PATH.
+    /// Configured binary for `backend`, else the bundled one, or None to
+    /// find it on PATH.
     pub fn bin_for(&self, backend: &Backend) -> Option<PathBuf> {
-        let s = match backend {
-            Backend::Openconnect => self.openconnect_bin.trim(),
-            Backend::Gpclient => self.gpclient_bin.trim(),
+        let (s, name) = match backend {
+            Backend::Openconnect => (self.openconnect_bin.trim(), "openconnect"),
+            Backend::Gpclient => (self.gpclient_bin.trim(), "gpclient"),
         };
         if s.is_empty() {
-            None
+            bundled_bin(name)
         } else {
             Some(PathBuf::from(s))
         }
     }
+}
+
+/// `<exe dir>\<name>\<name>.exe`, the layout of the Windows release zip.
+#[cfg(windows)]
+fn bundled_bin(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?.join(name).join(format!("{name}.exe"));
+    bin.is_file().then_some(bin)
+}
+
+#[cfg(not(windows))]
+fn bundled_bin(_name: &str) -> Option<PathBuf> {
+    None
 }
 
 /// The whole on-disk config (no secrets — those live in the keyring).
@@ -140,7 +163,7 @@ impl AppConfig {
         }
         // System-wide fallback (written by the NixOS module): only used when
         // the user has no config of their own. Overridable for tests.
-        let system_path = std::env::var("GPCONNECT_SYSTEM_CONFIG")
+        let system_path = std::env::var("PALISADE_SYSTEM_CONFIG")
             .unwrap_or_else(|_| "/etc/palisade/config.json".into());
         std::fs::read_to_string(system_path)
             .ok()
@@ -233,7 +256,7 @@ mod tests {
         // SAFETY: tests run single-threaded per process; we only read the var
         // inside AppConfig::load.
         unsafe { std::env::set_var("PALISADE_CONFIG", tmp.join("nope.json")) };
-        unsafe { std::env::set_var("GPCONNECT_SYSTEM_CONFIG", tmp.join("nope.json")) };
+        unsafe { std::env::set_var("PALISADE_SYSTEM_CONFIG", tmp.join("nope.json")) };
         assert_eq!(AppConfig::load(), AppConfig::default());
     }
 }

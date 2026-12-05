@@ -5,6 +5,7 @@
 //! through a small shared cell, the same lock-free-of-async pattern the rest
 //! of the app uses.
 
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
@@ -17,7 +18,7 @@ use palisade_core::ConnState;
 #[path = "tray_win.rs"]
 mod tray_win;
 #[cfg(windows)]
-pub use tray_win::TrayHandle;
+pub use tray_win::{activate_running, TrayHandle};
 
 /// What the tray should tell the user right now.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]

@@ -24,16 +24,6 @@ fn process_exists(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-#[cfg(not(unix))]
-fn signal(_pid: i32, _sig: i32) -> bool {
-    false
-}
-
-#[cfg(not(unix))]
-fn process_exists(_pid: i32) -> bool {
-    false
-}
-
 /// Claims the instance lock, terminating older Palisade processes first.
 ///
 /// Returns the locked file, which must stay alive for the duration of the
@@ -50,6 +40,12 @@ pub fn claim() -> Option<std::fs::File> {
 
     // Someone else holds it: ask them to leave, then take over.
     if file.try_lock_exclusive().is_err() {
+        // Windows cannot replace the old instance (see `terminate`), so bring
+        // it forward and let this launch end instead of running two.
+        #[cfg(windows)]
+        if crate::tray::activate_running() {
+            std::process::exit(0);
+        }
         let old = std::fs::read_to_string(&path).unwrap_or_default();
         let old: i32 = old.trim().parse().unwrap_or(0);
         if old > 0 && old != std::process::id() as i32 {
